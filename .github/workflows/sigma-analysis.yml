@@ -1,11 +1,11 @@
 
-name: Sigma Battle Royale - IL2CPP Analysis
+name: Sigma Battle Royale - Full IL2CPP Recovery
 
 on:
   workflow_dispatch:
   push:
     paths:
-      - 'input/**'
+      - '*.apk'
       - '.github/workflows/sigma-analysis.yml'
 
 permissions:
@@ -13,33 +13,18 @@ permissions:
 
 jobs:
   analyze:
-    name: Build Cpp2IL & Analyze Sigma
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
     steps:
-      # 1. Checkout repository Sigma
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # 2. Inspect APK location
-      - name: Inspect Input Files
-        run: |
-          echo "=== Repository files ==="
-          find . -maxdepth 3 -type f | head -200
-
-          echo "=== APK files ==="
-          find . -type f -iname "*.apk" \
-            -not -path "./.git/*" \
-            -not -path "./Cpp2IL-src/*"
-
-      # 3. Setup .NET
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
 
-      # 4. Checkout Cpp2IL
       - name: Checkout Cpp2IL
         uses: actions/checkout@v4
         with:
@@ -47,7 +32,6 @@ jobs:
           ref: development
           path: Cpp2IL-src
 
-      # 5. Build Cpp2IL
       - name: Build Cpp2IL
         run: |
           dotnet publish Cpp2IL-src/Cpp2IL/Cpp2IL.csproj \
@@ -58,54 +42,85 @@ jobs:
             -p:PublishSingleFile=true \
             -o "$RUNNER_TEMP/cpp2il"
 
-      # 6. Locate APK
-
       - name: Locate Sigma APK
         id: locate
         shell: bash
         run: |
           set -euo pipefail
 
-          APK=$(find . -type f -iname "*.apk" \
+          APK=$(find . -maxdepth 3 -type f \
+            -iname "*.apk" \
             -not -path "./.git/*" \
-            -not -path "./Cpp2IL-src/*" \
             -print -quit)
 
           if [ -z "$APK" ]; then
-            echo "::error::APK tidak ditemukan!"
+            echo "::error::Sigma APK not found"
             exit 1
           fi
 
-          echo "APK ditemukan: $APK"
+          echo "Found APK: $APK"
           ls -lh "$APK"
 
           echo "apk_path=$GITHUB_WORKSPACE/${APK#./}" \
             >> "$GITHUB_OUTPUT"
-            
-      # 7. Analyze APK
-      - name: Analyze Sigma with Cpp2IL
+
+      - name: Check Output Formats
         run: |
+          "$RUNNER_TEMP/cpp2il/Cpp2IL" \
+            --list-output-formats \
+            | tee available-formats.txt
+
+          grep -q "dll_il_recovery" available-formats.txt
+
+      - name: Recover Sigma DLLs
+        run: |
+          set -o pipefail
+
           mkdir -p cpp2il_out
 
           "$RUNNER_TEMP/cpp2il/Cpp2IL" \
             --game-path="${{ steps.locate.outputs.apk_path }}" \
+            --output-as dll_il_recovery \
             --output-to="$GITHUB_WORKSPACE/cpp2il_out" \
-            --verbose
+            --verbose \
+            2>&1 | tee cpp2il_out/analysis.log
 
-      # 8. Inspect output
-      - name: Inspect Analysis Results
+      - name: Verify Recovered Files
+        run: |
+          set -euo pipefail
+
+          echo "=== Recovered files ==="
+          find cpp2il_out -type f -print
+
+          DLL_COUNT=$(find cpp2il_out -type f -name "*.dll" | wc -l)
+
+          echo "Recovered DLL count: $DLL_COUNT"
+
+          if [ "$DLL_COUNT" -eq 0 ]; then
+            echo "::error::No recovered DLL files found"
+            exit 1
+          fi
+
+          echo "DLL recovery successful"
+
+      - name: Package Results
         if: always()
         run: |
-          echo "=== Analysis output ==="
-          find cpp2il_out -type f 2>/dev/null | head -300 || true
+          mkdir -p package
 
-      # 9. Upload results
-      - name: Upload Sigma Analysis
+          cp -r cpp2il_out package/ 2>/dev/null || true
+          cp available-formats.txt package/ 2>/dev/null || true
+
+          zip -r Sigma-IL2CPP-Analysis.zip package
+
+          ls -lh Sigma-IL2CPP-Analysis.zip
+
+      - name: Upload Final ZIP
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: Sigma-IL2CPP-Analysis
-          path: cpp2il_out/
+          path: Sigma-IL2CPP-Analysis.zip
           if-no-files-found: warn
           retention-days: 7
-
+          
