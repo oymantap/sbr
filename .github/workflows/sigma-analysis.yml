@@ -1,0 +1,58 @@
+
+name: Sigma Battle Royale Analysis
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'input/**'
+      - '.github/workflows/sigma-analysis.yml'
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout Sigma repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Checkout Cpp2IL
+        uses: actions/checkout@v4
+        with:
+          repository: SamboyCoding/Cpp2IL
+          ref: development
+          path: Cpp2IL-src
+
+      - name: Build Cpp2IL
+        run: |
+          dotnet publish Cpp2IL-src/Cpp2IL/Cpp2IL.csproj \
+            -c Release \
+            -f net10.0 \
+            -r linux-x64 \
+            --self-contained true \
+            -p:PublishSingleFile=true \
+            -o "$RUNNER_TEMP/cpp2il"
+
+      - name: Analyze Sigma APK
+        run: |
+          mkdir -p cpp2il_out
+
+          "$RUNNER_TEMP/cpp2il/Cpp2IL" \
+            --game-path="$GITHUB_WORKSPACE/input/Sigma_Battle_Royale_1.0.0.7.apk" \
+            --output-to="$GITHUB_WORKSPACE/cpp2il_out" \
+            --verbose
+
+      - name: Upload analysis results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sigma-IL2CPP-Analysis
+          path: cpp2il_out/
+          if-no-files-found: warn
+          retention-days: 7
