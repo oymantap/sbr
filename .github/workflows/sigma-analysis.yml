@@ -59,28 +59,29 @@ jobs:
             -o "$RUNNER_TEMP/cpp2il"
 
       # 6. Locate APK
+
       - name: Locate Sigma APK
         id: locate
         shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p input
-
-          APK=$(find input -type f -iname "*.apk" -print -quit)
+          APK=$(find . -type f -iname "*.apk" \
+            -not -path "./.git/*" \
+            -not -path "./Cpp2IL-src/*" \
+            -print -quit)
 
           if [ -z "$APK" ]; then
             echo "::error::APK tidak ditemukan!"
-            echo "Pastikan APK sudah di-commit ke folder input/"
             exit 1
           fi
 
           echo "APK ditemukan: $APK"
           ls -lh "$APK"
 
-          echo "apk_path=$GITHUB_WORKSPACE/$APK" \
+          echo "apk_path=$GITHUB_WORKSPACE/${APK#./}" \
             >> "$GITHUB_OUTPUT"
-
+            
       # 7. Analyze APK
       - name: Analyze Sigma with Cpp2IL
         run: |
