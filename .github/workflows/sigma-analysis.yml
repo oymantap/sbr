@@ -124,3 +124,37 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
           
+      - name: Decompile Assembly-CSharp to C#
+        run: |
+          dotnet tool install --global ilspycmd
+          export PATH="$PATH:$HOME/.dotnet/tools"
+
+          mkdir -p source_code
+
+          ilspycmd \
+            -p \
+            -o source_code/Assembly-CSharp \
+            cpp2il_out/Assembly-CSharp.dll
+
+      - name: Find Networking Classes
+        run: |
+          echo "=== NETWORKING REFERENCES ==="
+
+          grep -RinE \
+            'Photon|Mirror|FishNet|PlayFab|Firebase|WebSocket|NetworkClient|Matchmaking|Lobby|Login|UnityWebRequest' \
+            source_code/Assembly-CSharp \
+            > source_code/networking_report.txt || true
+
+      - name: Package Source Code
+        if: always()
+        run: |
+          zip -r Sigma-Source-Code.zip source_code
+
+      - name: Upload Decompiled Source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sigma-Source-Code
+          path: Sigma-Source-Code.zip
+          retention-days: 7
+          
