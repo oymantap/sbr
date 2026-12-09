@@ -27,20 +27,34 @@ jobs:
           test -n "$APK" || { echo "APK not found"; exit 1; }
           echo "path=$APK" >> "$GITHUB_OUTPUT"
 
+
       - name: Download AssetRipper
+        shell: bash
         run: |
-          curl -fL \
+          set -e
+          curl -fL --retry 3 \
             https://github.com/AssetRipper/AssetRipper/releases/download/2.0.0/AssetRipper_linux_x64.tar.xz \
             -o /tmp/assetripper.tar.xz
+
           mkdir -p /tmp/assetripper
           tar -xJf /tmp/assetripper.tar.xz -C /tmp/assetripper
-          find /tmp/assetripper -type f -name AssetRipper -exec chmod +x {} \;
-          find /tmp/assetripper -type f -name AssetRipper -print -quit > /tmp/ripper-path
+
+          RIPPER="$(find /tmp/assetripper -type f -name 'AssetRipper.GUI.Free' -print -quit)"
+          test -n "$RIPPER" || {
+            echo "AssetRipper.GUI.Free not found"
+            find /tmp/assetripper -maxdepth 2 -type f
+            exit 1
+          }
+
+          chmod +x "$RIPPER"
+          echo "$RIPPER" > /tmp/ripper-path
 
       - name: Load APK for metadata inspection
         env:
           APK_PATH: ${{ steps.apk.outputs.path }}
+        shell: bash
         run: |
+          set -e
           mkdir -p asset-inventory
           RIPPER="$(cat /tmp/ripper-path)"
 
@@ -49,12 +63,22 @@ jobs:
           PID=$!
           trap 'kill "$PID" 2>/dev/null || true' EXIT
 
+          READY=0
           for i in $(seq 1 90); do
-            curl -fsS http://127.0.0.1:5000/ >/dev/null && break
+            if curl -fsS http://127.0.0.1:5000/ >/dev/null; then
+              READY=1
+              break
+            fi
             sleep 2
           done
 
-          curl -fsS -o asset-inventory/load-response.txt \
+          if [ "$READY" != 1 ]; then
+            echo "AssetRipper server failed to start"
+            cat asset-inventory/assetripper.log || true
+            exit 1
+          fi
+
+          curl -sS -o asset-inventory/load-response.txt \
             --data-urlencode "Path=$APK_PATH" \
             http://127.0.0.1:5000/LoadFile
 
@@ -66,13 +90,14 @@ jobs:
             echo "- APK: $APK_PATH"
             echo "- AssetRipper: 2.0.0"
             echo "- Metadata/log inspection only."
-            echo "- No Unity project or game assets exported."
+            echo "- No project or game assets exported."
             echo
             echo "## Relevant log entries"
             grep -Ei \
               'Unity version|loading|loaded|collection|scene|bundle|resource|error|warning' \
               asset-inventory/assetripper.log || true
           } > asset-inventory/REPORT.md
+          
 
       - name: Upload metadata report
         if: always()
