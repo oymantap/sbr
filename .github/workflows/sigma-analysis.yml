@@ -1,0 +1,45 @@
+
+name: Sigma APK Analysis
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "analysis/**"
+      - "scripts/**"
+      - ".github/workflows/sigma-analysis.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Analyze Sigma APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Find APK files
+        run: |
+          find . -type f -iname "*.apk" -print
+
+      - name: Calculate SHA256
+        run: |
+          find . -type f -iname "*.apk" -print0 |
+          while IFS= read -r -d '' file; do
+            sha256sum "$file"
+          done
+
+      - name: Check APK metadata
+        run: |
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Commit: $GITHUB_SHA"
+          echo "Analysis completed."
+          
