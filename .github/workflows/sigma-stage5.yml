@@ -1,0 +1,185 @@
+
+name: Sigma Stage 5 - Game Architecture Mapper
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unzip binutils python3
+
+      - name: Download APK
+        run: |
+          mkdir -p work reports
+          curl -fL --retry 3 \
+            "https://github.com/oymantap/sbr/releases/download/1/Sigma_1.0.0.apk" \
+            -o work/sigma.apk
+
+      - name: Verify APK
+        run: |
+          echo "b8815051484f63d97570dd60fd5007e3a84d52fde65d5058279fdc06164248b1  work/sigma.apk" \
+            | sha256sum -c -
+
+      - name: Extract metadata and libraries
+        run: |
+          unzip -q work/sigma.apk \
+            'assets/bin/Data/Managed/Metadata/global-metadata.dat' \
+            'lib/armeabi-v7a/libil2cpp.so' \
+            'lib/armeabi-v7a/libff_voice_engine.so' \
+            -d work/extracted
+
+      - name: Map architecture indicators
+        run: |
+          python3 - <<'PY'
+          import re, json, subprocess
+          from pathlib import Path
+          from collections import defaultdict
+
+          root = Path("work/extracted")
+          out = Path("reports")
+
+          categories = {
+              "account_auth": [
+                  "account", "login", "auth", "session",
+                  "credential", "profile", "player"
+              ],
+              "lobby_room": [
+                  "lobby", "room", "party", "team",
+                  "invite", "waiting"
+              ],
+              "matchmaking": [
+                  "matchmaking", "matchmaker", "match",
+                  "queue", "rank", "battle"
+              ],
+              "game_networking": [
+                  "network", "socket", "server", "client",
+                  "connection", "packet", "gateway",
+                  "protocol", "transport"
+              ],
+              "region_config": [
+                  "region", "serverip", "serverport",
+                  "endpoint", "cluster", "channel"
+              ],
+              "voice": [
+                  "voice", "microphone", "mcu",
+                  "audio", "speaker", "ffvoice"
+              ]
+          }
+
+          targets = [
+              root / "assets/bin/Data/Managed/Metadata/global-metadata.dat",
+              root / "lib/armeabi-v7a/libil2cpp.so",
+              root / "lib/armeabi-v7a/libff_voice_engine.so"
+          ]
+
+          report = defaultdict(list)
+
+          for target in targets:
+              if not target.exists():
+                  continue
+
+              result = subprocess.run(
+                  ["strings", "-a", "-n", "5", str(target)],
+                  capture_output=True,
+                  text=True,
+                  errors="replace"
+              )
+
+              seen = set()
+
+              for line in result.stdout.splitlines():
+                  line = line.strip()
+
+                  if not line or len(line) > 250:
+                      continue
+
+                  lower = line.lower()
+
+                  for category, terms in categories.items():
+                      if any(term in lower for term in terms):
+                          key = (category, line)
+                          if key not in seen:
+                              report[category].append({
+                                  "source": target.name,
+                                  "indicator": line
+                              })
+                              seen.add(key)
+
+          # Inspect exported/imported symbols in native libraries.
+          symbols = {}
+
+          for target in targets[1:]:
+              if not target.exists():
+                  continue
+
+              result = subprocess.run(
+                  ["readelf", "-Ws", str(target)],
+                  capture_output=True,
+                  text=True,
+                  errors="replace"
+              )
+
+              symbols[target.name] = [
+                  line.strip()
+                  for line in result.stdout.splitlines()
+                  if re.search(
+                      r'voice|network|socket|server|client|'
+                      r'connect|login|region|match',
+                      line,
+                      re.I
+                  )
+              ][:500]
+
+          data = {
+              "categories": dict(report),
+              "native_symbols": symbols,
+              "note": (
+                  "String matches are investigation leads, "
+                  "not proof of implemented functionality."
+              )
+          }
+
+          (out / "architecture-report.json").write_text(
+              json.dumps(data, indent=2)
+          )
+
+          with (out / "architecture-report.md").open("w") as f:
+              f.write("# Sigma Architecture Mapper\n\n")
+
+              for category, items in report.items():
+                  f.write(f"## {category}\n")
+                  for item in items[:250]:
+                      f.write(
+                          f"- `{item['indicator']}` "
+                          f"— `{item['source']}`\n"
+                      )
+                  f.write("\n")
+
+              f.write("## Native symbols\n")
+              for library, items in symbols.items():
+                  f.write(f"\n### {library}\n")
+                  for item in items[:100]:
+                      f.write(f"- `{item}`\n")
+
+          print("Architecture mapping completed.")
+          for category, items in report.items():
+              print(category, len(items))
+          PY
+
+      - name: Upload reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: sigma-stage5-results
+          path: reports/
+          if-no-files-found: error
+          retention-days: 30
