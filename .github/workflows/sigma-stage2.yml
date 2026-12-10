@@ -1,0 +1,116 @@
+
+name: Sigma Static Analysis - Stage 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y aapt apktool unzip binutils python3
+
+      - name: Download APK
+        run: |
+          mkdir -p work reports
+          curl -fL --retry 3 \
+            "https://github.com/oymantap/sbr/releases/download/1/Sigma_1.0.0.apk" \
+            -o work/sigma.apk
+
+      - name: Verify APK
+        run: |
+          echo "b8815051484f63d97570dd60fd5007e3a84d52fde65d5058279fdc06164248b1  work/sigma.apk" | sha256sum -c -
+
+      - name: Decode manifest
+        continue-on-error: true
+        run: |
+          aapt dump badging work/sigma.apk > reports/badging.txt
+          aapt dump permissions work/sigma.apk > reports/permissions.txt
+          apktool d -f -s -r work/sigma.apk -o work/decoded
+          cp work/decoded/AndroidManifest.xml reports/AndroidManifest.xml
+
+      - name: Extract networking indicators
+        run: |
+          unzip -q work/sigma.apk -d work/extracted
+
+          python3 - <<'PY'
+          import subprocess, re
+          from pathlib import Path
+
+          base = Path("work/extracted")
+          output = Path("reports/network-indicators.txt")
+
+          keywords = re.compile(
+              r'https?://|wss?://|socket|matchmaking|lobby|'
+              r'login|gateway|region|photon|playfab|nakama|'
+              r'websocket|grpc|firebase|server',
+              re.I
+          )
+
+          sensitive = re.compile(
+              r'(api[_-]?key|access[_-]?token|secret|password|'
+              r'authorization)\s*[:=]\s*\S+',
+              re.I
+          )
+
+          targets = [
+              base / "lib/armeabi-v7a/libil2cpp.so",
+              base / "assets/bin/Data/Managed/Metadata/global-metadata.dat"
+          ]
+
+          with output.open("w") as out:
+              for target in targets:
+                  if not target.exists():
+                      continue
+
+                  out.write(f"\n## {target.name}\n")
+                  result = subprocess.run(
+                      ["strings", "-a", "-n", "5", str(target)],
+                      capture_output=True, text=True, errors="replace"
+                  )
+
+                  seen = set()
+                  for line in result.stdout.splitlines():
+                      line = line.strip()
+                      if not keywords.search(line):
+                          continue
+                      if sensitive.search(line):
+                          line = "[REDACTED: sensitive-looking value]"
+                      if line not in seen:
+                          out.write(line[:500] + "\n")
+                          seen.add(line)
+
+          print("Static indicator extraction complete.")
+          PY
+
+      - name: Generate file summary
+        run: |
+          {
+            echo "# Sigma Stage 2"
+            echo
+            echo "## APK identity"
+            cat reports/badging.txt
+            echo
+            echo "## Permissions"
+            cat reports/permissions.txt
+            echo
+            echo "## Networking indicators"
+            cat reports/network-indicators.txt
+          } > reports/stage2-summary.md
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: sigma-stage2-results
+          path: reports/
+          if-no-files-found: error
+          retention-days: 30
+          
