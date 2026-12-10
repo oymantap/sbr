@@ -1,0 +1,193 @@
+name: Sigma Stage 3 - Asset and Network Mapper
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unzip python3
+
+      - name: Download original APK
+        run: |
+          mkdir -p work reports
+          curl -fL --retry 3 \
+            "https://github.com/oymantap/sbr/releases/download/1/Sigma_1.0.0.apk" \
+            -o work/sigma.apk
+
+      - name: Verify APK
+        run: |
+          echo "b8815051484f63d97570dd60fd5007e3a84d52fde65d5058279fdc06164248b1  work/sigma.apk" \
+            | sha256sum -c -
+
+      - name: Scan assets and configuration
+        run: |
+          python3 - <<'PY'
+          import zipfile, re, json, csv
+          from pathlib import Path
+          from collections import Counter
+
+          apk = "work/sigma.apk"
+          out = Path("reports")
+          out.mkdir(exist_ok=True)
+
+          url_re = re.compile(
+              rb'https?://[A-Za-z0-9._~:/?#\[\]@!$&\'()*+,;=%-]+',
+              re.I
+          )
+          domain_re = re.compile(
+              rb'(?<![A-Za-z0-9_-])'
+              rb'(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}'
+              rb'(?::[0-9]{1,5})?',
+              re.I
+          )
+          keyword_re = re.compile(
+              rb'endpoint|base.?url|server.?ip|server.?port|'
+              rb'match.?making|match.?server|lobby|region|'
+              rb'websocket|socket|gateway|api.?url',
+              re.I
+          )
+          secret_re = re.compile(
+              rb'(token|secret|password|api.?key|authorization)',
+              re.I
+          )
+
+          config_ext = (
+              ".json", ".xml", ".ini", ".cfg", ".conf",
+              ".config", ".yaml", ".yml", ".properties"
+          )
+
+          urls, domains, candidates = set(), set(), []
+          inventory = []
+          file_types = Counter()
+
+          def safe_text(data):
+              text = data.decode("utf-8", errors="replace")
+              text = re.sub(
+                  r'(?i)(token|secret|password|api[_-]?key|authorization)'
+                  r'(["\\s:=]+)[^\\s,;"\\}]+',
+                  r'\1\2[REDACTED]',
+                  text
+              )
+              return text[:350]
+
+          with zipfile.ZipFile(apk) as z:
+              for info in z.infolist():
+                  name = info.filename
+                  if info.is_dir():
+                      continue
+
+                  inventory.append((name, info.file_size))
+                  ext = Path(name).suffix.lower()
+                  file_types[ext or "[no extension]"] += 1
+
+                  try:
+                      data = z.read(info)
+                  except Exception:
+                      continue
+
+                  if ext in config_ext:
+                      candidates.append({
+                          "path": name,
+                          "size": info.file_size
+                      })
+
+                  # Scan printable strings from assets and native binaries.
+                  if (
+                      name.startswith("assets/")
+                      or name.endswith(".so")
+                      or name.endswith(".dat")
+                      or ext in config_ext
+                  ):
+                      strings = re.findall(
+                          rb'[\x20-\x7e]{5,}', data
+                      )
+
+                      for s in strings:
+                          for u in url_re.findall(s):
+                              urls.add(u.decode("ascii", "ignore")[:400])
+
+                          for d in domain_re.findall(s):
+                              domains.add(d.decode("ascii", "ignore")[:200])
+
+                          if keyword_re.search(s):
+                              candidates.append({
+                                  "path": name,
+                                  "indicator": safe_text(s)
+                              })
+
+          # Remove obvious non-network file extensions from domain candidates.
+          domains = {
+              d for d in domains
+              if not re.search(
+                  r'\.(png|jpg|jpeg|webp|asset|bundle|dll|so|dat|txt)$',
+                  d, re.I
+              )
+          }
+
+          (out / "urls.txt").write_text(
+              "\n".join(sorted(urls)), encoding="utf-8"
+          )
+          (out / "domains.txt").write_text(
+              "\n".join(sorted(domains)), encoding="utf-8"
+          )
+          (out / "config-candidates.json").write_text(
+              json.dumps(candidates, indent=2), encoding="utf-8"
+          )
+
+          with (out / "asset-inventory.csv").open(
+              "w", newline="", encoding="utf-8"
+          ) as f:
+              w = csv.writer(f)
+              w.writerow(["path", "size_bytes"])
+              w.writerows(inventory)
+
+          (out / "file-types.json").write_text(
+              json.dumps(file_types.most_common(), indent=2),
+              encoding="utf-8"
+          )
+
+          summary = [
+              "# Sigma Stage 3",
+              "",
+              f"- APK entries: {len(inventory)}",
+              f"- URL strings: {len(urls)}",
+              f"- Domain candidates: {len(domains)}",
+              f"- Config/indicator candidates: {len(candidates)}",
+              "",
+              "## URLs",
+              *[f"- `{u}`" for u in sorted(urls)],
+              "",
+              "## Domain candidates",
+              *[f"- `{d}`" for d in sorted(domains)],
+              "",
+              "## Config candidate paths",
+              *[
+                  f"- `{x['path']}`"
+                  for x in candidates if "indicator" not in x
+              ]
+          ]
+          (out / "stage3-summary.md").write_text(
+              "\n".join(summary), encoding="utf-8"
+          )
+
+          print("\n".join(summary[:20]))
+          PY
+
+      - name: Upload reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: sigma-stage3-results
+          path: reports/
+          if-no-files-found: error
+          retention-days: 30
+          
