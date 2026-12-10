@@ -1,0 +1,160 @@
+
+name: Sigma Stage 4 - Configuration Inspector
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Prepare
+        run: |
+          mkdir -p work reports
+
+      - name: Download APK
+        run: |
+          curl -fL --retry 3 \
+            "https://github.com/oymantap/sbr/releases/download/1/Sigma_1.0.0.apk" \
+            -o work/sigma.apk
+
+      - name: Verify APK
+        run: |
+          echo "b8815051484f63d97570dd60fd5007e3a84d52fde65d5058279fdc06164248b1  work/sigma.apk" | sha256sum -c -
+
+      - name: Inspect configuration
+        run: |
+          python3 - <<'PY'
+          import zipfile, re, json
+          from pathlib import Path
+
+          apk = "work/sigma.apk"
+          out = Path("reports")
+
+          extensions = {
+              ".json", ".xml", ".ini", ".cfg",
+              ".conf", ".config", ".yaml", ".yml",
+              ".properties", ".txt"
+          }
+
+          keywords = re.compile(
+              r"server.?ip|server.?port|endpoint|base.?url|"
+              r"match.?making|match.?server|lobby|region|"
+              r"gateway|websocket|socket|voice.?server|"
+              r"firebase|hot.?update|cdn",
+              re.I
+          )
+
+          sensitive = re.compile(
+              r"(token|secret|password|api[_-]?key|authorization)",
+              re.I
+          )
+
+          url = re.compile(
+              r"https?://[^\s\"'<>]+|wss?://[^\s\"'<>]+",
+              re.I
+          )
+
+          results = []
+          configs = []
+
+          def redact(s):
+              return re.sub(
+                  r'(?i)(token|secret|password|api[_-]?key|authorization)'
+                  r'(["\\s:=]+)[^\\s,;"\\}]+',
+                  r'\1\2[REDACTED]',
+                  s
+              )
+
+          with zipfile.ZipFile(apk) as z:
+              for info in z.infolist():
+                  name = info.filename
+                  if info.is_dir():
+                      continue
+
+                  ext = Path(name).suffix.lower()
+                  is_config = ext in extensions
+
+                  if is_config:
+                      configs.append({
+                          "path": name,
+                          "size": info.file_size
+                      })
+
+                  if not (
+                      is_config
+                      or name.endswith(".so")
+                      or name.endswith(".dat")
+                  ):
+                      continue
+
+                  try:
+                      data = z.read(info)
+                  except Exception:
+                      continue
+
+                  strings = re.findall(
+                      rb'[\x20-\x7e]{5,}', data
+                  )
+
+                  for raw in strings:
+                      s = raw.decode("utf-8", errors="replace")
+
+                      if not keywords.search(s):
+                          continue
+
+                      # Never publish sensitive-looking values.
+                      safe = redact(s[:600])
+
+                      results.append({
+                          "file": name,
+                          "indicator": safe
+                      })
+
+          # Deduplicate identical findings.
+          unique = {
+              (x["file"], x["indicator"]): x
+              for x in results
+          }
+          results = list(unique.values())
+
+          (out / "config-files.json").write_text(
+              json.dumps(configs, indent=2)
+          )
+
+          (out / "indicators.json").write_text(
+              json.dumps(results, indent=2)
+          )
+
+          with (out / "stage4-report.md").open("w") as f:
+              f.write("# Sigma Stage 4 Report\n\n")
+              f.write(f"- Config files: {len(configs)}\n")
+              f.write(f"- Unique indicators: {len(results)}\n\n")
+
+              f.write("## Configuration files\n")
+              for item in configs:
+                  f.write(f"- `{item['path']}` ({item['size']} bytes)\n")
+
+              f.write("\n## Indicators\n")
+              for item in results:
+                  f.write(f"\n### `{item['file']}`\n")
+                  f.write(f"- `{item['indicator']}`\n")
+
+          print("Configuration inspection completed.")
+          print("Config files:", len(configs))
+          print("Indicators:", len(results))
+          PY
+
+      - name: Upload reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: sigma-stage4-results
+          path: reports/
+          if-no-files-found: error
+          retention-days: 30
+          
