@@ -1,5 +1,5 @@
 
-name: Sigma Release Analyzer
+name: Sigma APK Inspector
 
 on:
   workflow_dispatch:
@@ -11,69 +11,236 @@ permissions:
   contents: read
 
 jobs:
-  analyze:
+  inspect:
+    name: Inspect Sigma Original APK
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
-      - name: Download Sigma APK
+      - name: Prepare workspace
         run: |
-          mkdir -p workspace reports
+          mkdir -p workspace extracted reports
 
-          URL="https://github.com/oymantap/sbr/releases/download/1/Sigma_1.0.0.apk"
-
+      - name: Download original APK
+        run: |
           curl -fL --retry 3 \
-            "$URL" \
+            "https://github.com/oymantap/sbr/releases/download/1/Sigma_1.0.0.apk" \
             -o workspace/Sigma_1.0.0.apk
 
           test -s workspace/Sigma_1.0.0.apk
 
-          echo "Download successful!"
-
-      - name: Calculate SHA256
-        id: hash
+      - name: Verify SHA256
         run: |
-          sha256sum workspace/Sigma_1.0.0.apk
+          EXPECTED="b8815051484f63d97570dd60fd5007e3a84d52fde65d5058279fdc06164248b1"
+          ACTUAL=$(sha256sum workspace/Sigma_1.0.0.apk | cut -d ' ' -f 1)
 
-          HASH=$(sha256sum workspace/Sigma_1.0.0.apk | cut -d ' ' -f 1)
-          SIZE=$(stat -c%s workspace/Sigma_1.0.0.apk)
+          echo "Expected: $EXPECTED"
+          echo "Actual:   $ACTUAL"
 
-          echo "sha256=$HASH" >> "$GITHUB_OUTPUT"
-          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+          if [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "ERROR: APK hash mismatch!"
+            exit 1
+          fi
 
-      - name: Generate JSON report
-        env:
-          HASH: ${{ steps.hash.outputs.sha256 }}
-          SIZE: ${{ steps.hash.outputs.size }}
-          REPO: ${{ github.repository }}
-          COMMIT: ${{ github.sha }}
+          echo "APK integrity check passed."
+
+      - name: Install inspection tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apktool unzip file
+
+      - name: Extract APK
+        run: |
+          unzip -q workspace/Sigma_1.0.0.apk -d extracted
+          echo "APK extraction completed."
+          find extracted -maxdepth 3 -type d | head -100
+
+      - name: Decode Android Manifest
+        continue-on-error: true
+        run: |
+          apktool d \
+            -f -s -r \
+            workspace/Sigma_1.0.0.apk \
+            -o workspace/decoded
+
+          if [ -f workspace/decoded/AndroidManifest.xml ]; then
+            cp workspace/decoded/AndroidManifest.xml \
+              reports/AndroidManifest.xml
+          fi
+
+      - name: Generate inspection reports
         run: |
           python3 - <<'PY'
-          import json
           import os
+          import json
+          import csv
+          import hashlib
+          import zipfile
+          import xml.etree.ElementTree as ET
           from pathlib import Path
+
+          apk = Path("workspace/Sigma_1.0.0.apk")
+          root = Path("extracted")
+          reports = Path("reports")
+
+          files = []
+          libraries = []
+          metadata = []
+          unity_files = []
+          firebase_configs = []
+
+          with zipfile.ZipFile(apk) as z:
+              for item in z.infolist():
+                  name = item.filename
+                  if item.is_dir():
+                      continue
+
+                  record = {
+                      "path": name,
+                      "size_bytes": item.file_size
+                  }
+                  files.append(record)
+
+                  if name.endswith(".so"):
+                      libraries.append(record)
+
+                  if (
+                      "global-metadata.dat" in name
+                      or "il2cpp" in name.lower()
+                  ):
+                      metadata.append(record)
+
+                  if (
+                      name.startswith("assets/")
+                      or name.startswith("assets\\")
+                  ):
+                      unity_files.append(record)
+
+                  if name.endswith("google-services.json"):
+                      try:
+                          config = json.loads(z.read(name))
+                          info = config.get("project_info", {})
+
+                          firebase_configs.append({
+                              "path": name,
+                              "project_id": info.get("project_id"),
+                              "project_number": info.get("project_number"),
+                              "client_packages": [
+                                  c.get("client_info", {})
+                                   .get("android_client_info", {})
+                                   .get("package_name")
+                                  for c in config.get("client", [])
+                              ],
+                              "api_keys_redacted": True
+                          })
+                      except Exception:
+                          firebase_configs.append({
+                              "path": name,
+                              "parse_error": True
+                          })
+
+          manifest = {}
+          manifest_path = Path(
+              "workspace/decoded/AndroidManifest.xml"
+          )
+
+          if manifest_path.exists():
+              try:
+                  tree = ET.parse(manifest_path)
+                  app = tree.getroot()
+                  ns = "{http://schemas.android.com/apk/res/android}"
+
+                  manifest = {
+                      "package": app.attrib.get("package"),
+                      "version_code": app.attrib.get(
+                          ns + "versionCode"
+                      ),
+                      "version_name": app.attrib.get(
+                          ns + "versionName"
+                      ),
+                      "permissions": [
+                          x.attrib.get(ns + "name")
+                          for x in app
+                          if x.tag.startswith("uses-permission")
+                      ],
+                      "sdk": next((
+                          {
+                              "min": x.attrib.get(ns + "minSdkVersion"),
+                              "target": x.attrib.get(ns + "targetSdkVersion")
+                          }
+                          for x in app if x.tag == "uses-sdk"
+                      ), None)
+                  }
+              except Exception as e:
+                  manifest = {"parse_error": str(e)}
+
+          digest = hashlib.sha256()
+          with apk.open("rb") as f:
+              for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                  digest.update(chunk)
 
           report = {
               "project": "Sigma Revival",
-              "repository": os.environ["REPO"],
-              "release_tag": "1",
-              "filename": "Sigma_1.0.0.apk",
-              "size_bytes": int(os.environ["SIZE"]),
-              "sha256": os.environ["HASH"],
-              "commit": os.environ["COMMIT"]
+              "filename": apk.name,
+              "size_bytes": apk.stat().st_size,
+              "sha256": digest.hexdigest(),
+              "manifest": manifest,
+              "file_count": len(files),
+              "library_count": len(libraries),
+              "metadata_count": len(metadata),
+              "unity_asset_count": len(unity_files),
+              "libraries": libraries,
+              "il2cpp_candidates": metadata,
+              "firebase": firebase_configs,
+              "files": files
           }
 
-          Path("reports/sigma-report.json").write_text(
+          (reports / "sigma-report.json").write_text(
               json.dumps(report, indent=2)
           )
 
-          print(json.dumps(report, indent=2))
+          with (reports / "file-inventory.csv").open(
+              "w", newline=""
+          ) as f:
+              writer = csv.DictWriter(
+                  f, fieldnames=["path", "size_bytes"]
+              )
+              writer.writeheader()
+              writer.writerows(files)
+
+          with (reports / "sigma-report.md").open("w") as f:
+              f.write("# Sigma APK Inspector Report\n\n")
+              f.write(f"- Filename: `{apk.name}`\n")
+              f.write(f"- Size: {apk.stat().st_size:,} bytes\n")
+              f.write(f"- SHA256: `{digest.hexdigest()}`\n")
+              f.write(f"- Package: `{manifest.get('package')}`\n")
+              f.write(f"- Files: {len(files)}\n")
+              f.write(f"- Native libraries: {len(libraries)}\n")
+              f.write(f"- IL2CPP candidates: {len(metadata)}\n")
+              f.write(f"- Unity assets: {len(unity_files)}\n")
+              f.write(f"- Firebase configs: {len(firebase_configs)}\n")
+              f.write("\n## Native Libraries\n")
+              for lib in libraries:
+                  f.write(f"- `{lib['path']}`\n")
+              f.write("\n## IL2CPP Candidates\n")
+              for item in metadata:
+                  f.write(f"- `{item['path']}`\n")
+
+          print(json.dumps({
+              "package": manifest.get("package"),
+              "files": len(files),
+              "libraries": len(libraries),
+              "il2cpp_candidates": len(metadata),
+              "unity_assets": len(unity_files),
+              "firebase_configs": len(firebase_configs)
+          }, indent=2))
           PY
 
-      - name: Upload report
+      - name: Upload inspection results
         uses: actions/upload-artifact@v4
         with:
-          name: sigma-analysis-report
-          path: reports/sigma-report.json
-          retention-days: 30
+          name: sigma-inspection-v1
+          path: reports/
           if-no-files-found: error
+          retention-days: 30
           
