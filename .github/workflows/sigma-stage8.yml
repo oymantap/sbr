@@ -77,6 +77,7 @@ jobs:
 
           echo "PUBLISH_DIR=$PUBLISH" >> "$GITHUB_ENV"
 
+
       - name: Install official plugins
         shell: bash
         run: |
@@ -84,16 +85,24 @@ jobs:
 
           PUBLISH="$PUBLISH_DIR"
 
-          cd "$PUBLISH"
+          curl -fL --retry 3 \
+            "https://github.com/djkaty/Il2CppInspectorPlugins/releases/download/2021.01.31/plugins.zip" \
+            -o /tmp/il2cpp-plugins.zip
 
-          bash "$GITHUB_WORKSPACE/tools-Il2CppInspector/get-plugins.sh"
+          unzip -q /tmp/il2cpp-plugins.zip \
+            -d "$PUBLISH"
 
           test -d "$PUBLISH/plugins"
 
-          find "$PUBLISH/plugins" -type f \
-            | tee "$GITHUB_WORKSPACE/output/plugin-inventory.txt"
+          find "$PUBLISH/plugins" -type f -name '*.dll' \
+            | sort \
+            | tee output/plugin-inventory.txt
 
-          test -s "$GITHUB_WORKSPACE/output/plugin-inventory.txt"
+          test "$(find "$PUBLISH/plugins" -type f -name '*.dll' | wc -l)" -ge 1
+
+          echo "PLUGIN_INSTALL=PASS" \
+            | tee output/plugin-status.txt
+            
 
       - name: Validate CLI and plugin path
         shell: bash
