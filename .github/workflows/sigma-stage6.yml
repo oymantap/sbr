@@ -12,145 +12,226 @@ jobs:
     runs-on: windows-latest
 
     steps:
+      # 1. Siapkan repository
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 2. Pasang .NET 6
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 8.0.x
+          dotnet-version: 6.0.x
 
+      # 3. Siapkan folder dan unduh APK
       - name: Download Sigma APK
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path input, output | Out-Null
 
           $url = "https://github.com/oymantap/sbr/releases/download/1/Sigma_1.0.0.apk"
-          Invoke-WebRequest -Uri $url -OutFile "input/sigma.apk"
+
+          Invoke-WebRequest `
+            -Uri $url `
+            -OutFile "input/sigma.apk"
 
           $expected = "b8815051484f63d97570dd60fd5007e3a84d52fde65d5058279fdc06164248b1"
-          $actual = (Get-FileHash "input/sigma.apk" -Algorithm SHA256).Hash.ToLower()
+
+          $actual = (Get-FileHash `
+            "input/sigma.apk" `
+            -Algorithm SHA256).Hash.ToLower()
 
           if ($actual -ne $expected) {
             throw "APK SHA256 mismatch. Stopping."
           }
 
-          Write-Host "APK hash verified."
+          Write-Host "APK SHA256 verified."
 
+      # 4. Ekstrak file IL2CPP
       - name: Extract IL2CPP files
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-          $zip = [System.IO.Compression.ZipFile]::OpenRead(
+          $apk = [System.IO.Compression.ZipFile]::OpenRead(
             "input/sigma.apk"
           )
 
-          $targets = @(
-            "assets/bin/Data/Managed/Metadata/global-metadata.dat",
-            "lib/armeabi-v7a/libil2cpp.so"
-          )
-
-          foreach ($target in $targets) {
-            $entry = $zip.GetEntry($target)
-
-            if ($null -eq $entry) {
-              throw "Missing APK entry: $target"
-            }
-
-            $name = Split-Path $target -Leaf
-            $destination = "input/$name"
-
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile(
-              $entry,
-              (Join-Path (Get-Location) $destination),
-              $true
+          try {
+            $targets = @(
+              "assets/bin/Data/Managed/Metadata/global-metadata.dat",
+              "lib/armeabi-v7a/libil2cpp.so"
             )
+
+            foreach ($target in $targets) {
+              $entry = $apk.GetEntry($target)
+
+              if ($null -eq $entry) {
+                throw "Missing APK entry: $target"
+              }
+
+              $name = Split-Path $target -Leaf
+              $destination = Join-Path "input" $name
+
+              [System.IO.Compression.ZipFileExtensions]::ExtractToFile(
+                $entry,
+                (Join-Path (Get-Location) $destination),
+                $true
+              )
+
+              Write-Host "Extracted: $target"
+            }
+          }
+          finally {
+            $apk.Dispose()
           }
 
-          $zip.Dispose()
-
-      - name: Download Il2CppDumper source
+      # 5. Unduh Il2CppDumper
+      - name: Download Il2CppDumper
         shell: pwsh
         run: |
-          git clone --depth 1 --branch v6.7.46 `
-            https://github.com/Perfare/Il2CppDumper.git tools/Il2CppDumper
+          git clone `
+            --depth 1 `
+            --branch v6.7.46 `
+            https://github.com/Perfare/Il2CppDumper.git `
+            tools/Il2CppDumper
 
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not download Il2CppDumper."
+          }
+
+      # 6. Build menggunakan target .NET 6
       - name: Build Il2CppDumper
         shell: pwsh
         run: |
-          dotnet build tools/Il2CppDumper/Il2CppDumper/Il2CppDumper.csproj `
-            -c Release -f net8.0
+          $project = "tools/Il2CppDumper/Il2CppDumper/Il2CppDumper.csproj"
+
+          if (!(Test-Path $project)) {
+            throw "Il2CppDumper project file not found."
+          }
+
+          dotnet --info
+
+          dotnet build $project `
+            -c Release `
+            -f net6.0
 
           if ($LASTEXITCODE -ne 0) {
             throw "Il2CppDumper build failed."
           }
 
-      - name: Run static IL2CPP analysis
+      # 7. Jalankan analisis statis
+      - name: Run IL2CPP analysis
         shell: pwsh
         run: |
-          $project = "tools/Il2CppDumper/Il2CppDumper"
-          $dll = "$project/bin/Release/net8.0/Il2CppDumper.dll"
-          $config = "$project/bin/Release/net8.0/config.json"
+          $base = "tools/Il2CppDumper/Il2CppDumper/bin/Release/net6.0"
+
+          $dll = Join-Path $base "Il2CppDumper.dll"
+          $config = Join-Path $base "config.json"
 
           if (!(Test-Path $dll)) {
-            throw "Il2CppDumper executable not found."
+            throw "Il2CppDumper.dll not found."
           }
 
-          if (Test-Path $config) {
-            $settings = Get-Content $config -Raw | ConvertFrom-Json
-            $settings.RequireAnyKey = $false
-            $settings | ConvertTo-Json -Depth 20 |
-              Set-Content $config
+          if (!(Test-Path $config)) {
+            throw "config.json not found."
           }
 
-          dotnet $dll `
-            "$((Resolve-Path input/libil2cpp.so).Path)" `
-            "$((Resolve-Path input/global-metadata.dat).Path)" `
-            "$((Resolve-Path output).Path)"
+          # Nonaktifkan prompt keyboard agar CI tidak macet.
+          $settings = Get-Content $config -Raw |
+            ConvertFrom-Json
+
+          $settings.RequireAnyKey = $false
+
+          $settings |
+            ConvertTo-Json -Depth 20 |
+            Set-Content $config
+
+          $binary = (Resolve-Path "input/libil2cpp.so").Path
+          $metadata = (Resolve-Path "input/global-metadata.dat").Path
+          $destination = (Resolve-Path "output").Path
+
+          dotnet $dll $binary $metadata $destination
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Static analysis failed. No protection bypass will be attempted."
+            throw "IL2CPP analysis process failed."
           }
 
+      # 8. Buat laporan pencarian class dan method
       - name: Generate focused report
         shell: pwsh
         run: |
-          $keywords = @(
-            "Lobby", "Room", "Matchmaking", "MatchMaking",
-            "Region", "ServerIP", "ServerPort",
-            "Login", "Account", "Session", "Player",
-            "CustomRoom", "NetworkLobby"
-          )
-
-          $dump = Get-ChildItem output -Recurse -Filter "dump.cs" |
+          $dump = Get-ChildItem `
+            "output" `
+            -Recurse `
+            -Filter "dump.cs" |
             Select-Object -First 1
 
+          $keywords = @(
+            "Lobby",
+            "Room",
+            "Matchmaking",
+            "MatchMaking",
+            "Region",
+            "ServerIP",
+            "ServerPort",
+            "Login",
+            "Account",
+            "Session",
+            "Player",
+            "CustomRoom",
+            "NetworkLobby"
+          )
+
           if ($dump) {
-            Select-String -Path $dump.FullName `
-              -Pattern $keywords -Context 2,4 |
-              Out-File output/focused-symbols.txt
+            Select-String `
+              -Path $dump.FullName `
+              -Pattern $keywords `
+              -Context 2,4 |
+              Out-File "output/focused-symbols.txt"
+
+            Write-Host "Focused symbols generated."
+          }
+          else {
+            "dump.cs was not generated." |
+              Set-Content "output/focused-symbols.txt"
+
+            Write-Warning "No dump.cs found."
           }
 
-          Get-ChildItem output -Recurse -File |
-            Select-Object FullName, Length |
-            Export-Csv output/file-inventory.csv -NoTypeInformation
+          Get-ChildItem "output" -Recurse -File |
+            Select-Object `
+              @{Name="File";Expression={$_.FullName}},
+              @{Name="SizeBytes";Expression={$_.Length}} |
+            Export-Csv `
+              "output/file-inventory.csv" `
+              -NoTypeInformation
 
           @"
-          # Sigma Stage 6
+          # Sigma Stage 6 Report
 
-          Static IL2CPP analysis.
-
+          ## Analysis
           - APK SHA256 verified.
-          - Input: libil2cpp.so + global-metadata.dat.
-          - Tool: Perfare Il2CppDumper v6.7.46.
-          - No original server contacted.
+          - Unity IL2CPP static inspection.
+          - Tool: Il2CppDumper v6.7.46.
+          - Runtime target: .NET 6.
+          - No original game server contacted.
           - No protection bypass attempted.
 
-          Review dump.cs, DummyDll, script.json,
-          stringliteral.json and focused-symbols.txt.
-          "@ | Set-Content output/stage6-report.md
+          ## Important outputs
+          - dump.cs
+          - DummyDll/
+          - script.json
+          - stringliteral.json
+          - il2cpp.h
+          - focused-symbols.txt
+          - file-inventory.csv
 
+          ## Important
+          String and class names are indicators.
+          They do not independently prove server behavior.
+          "@ | Set-Content "output/stage6-report.md"
+
+      # 9. Upload hasil
       - name: Upload Stage 6 results
         uses: actions/upload-artifact@v4
         with:
