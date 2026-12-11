@@ -1,0 +1,127 @@
+
+name: Sigma Stage 8 - Il2CppInspector
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare
+        run: mkdir -p input output
+
+      - name: Install .NET SDK 3.1
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 3.1.426
+
+      - name: Clone pinned Il2CppInspector release
+        run: |
+          git clone --recursive \
+            --branch 2021.1 \
+            https://github.com/djkaty/Il2CppInspector.git \
+            tools-Il2CppInspector
+
+          git -C tools-Il2CppInspector rev-parse HEAD \
+            > output/tool-commit.txt
+
+      - name: Build Linux CLI
+        run: |
+          cd tools-Il2CppInspector/Il2CppInspector.CLI
+
+          dotnet publish \
+            -r linux-x64 \
+            -c Release \
+            --self-contained true
+
+          cd ../../
+
+          find tools-Il2CppInspector/Il2CppInspector.CLI/bin/Release \
+            -type f -name Il2CppInspector -print
+
+      - name: Validate CLI
+        run: |
+          CLI="tools-Il2CppInspector/Il2CppInspector.CLI/bin/Release/netcoreapp3.1/linux-x64/publish/Il2CppInspector"
+
+          test -f "$CLI"
+          chmod +x "$CLI"
+
+          "$CLI" --help > output/cli-help.txt 2>&1
+
+          grep -q -- '--bin' output/cli-help.txt
+          grep -q -- '--select-outputs' output/cli-help.txt
+
+      - name: Download and verify Sigma APK
+        run: |
+          curl -fL \
+            "https://github.com/oymantap/sbr/releases/download/1/Sigma_1.0.0.apk" \
+            -o input/sigma.apk
+
+          echo "b8815051484f63d97570dd60fd5007e3a84d52fde65d5058279fdc06164248b1  input/sigma.apk" \
+            | sha256sum -c -
+
+      - name: Analyze APK metadata
+        run: |
+          CLI="tools-Il2CppInspector/Il2CppInspector.CLI/bin/Release/netcoreapp3.1/linux-x64/publish/Il2CppInspector"
+
+          set +e
+
+          "$CLI" \
+            --bin input/sigma.apk \
+            --select-outputs \
+            --cs-out output/csharp \
+            --layout class \
+            --suppress-metadata \
+            > output/analysis.log 2>&1
+
+          STATUS=$?
+
+          set -e
+
+          echo "$STATUS" > output/analysis.exitcode
+
+          if [ "$STATUS" -ne 0 ]; then
+            cat output/analysis.log
+            exit "$STATUS"
+          fi
+
+          find output/csharp -type f -name '*.cs' -size +0c \
+            | tee output/generated-files.txt
+
+          test -s output/generated-files.txt
+
+      - name: Generate report
+        if: always()
+        run: |
+          {
+            echo "# Sigma Stage 8"
+            echo
+            echo "- Tool: Il2CppInspector 2021.1"
+            echo "- Unity: 2018.4.11f1"
+            echo "- Metadata: 24.1"
+            echo "- Architecture: ARMv7"
+            echo
+            echo "## Exit code"
+            cat output/analysis.exitcode 2>/dev/null || true
+            echo
+            echo "## Generated C# files"
+            cat output/generated-files.txt 2>/dev/null || true
+          } > output/stage8-report.md
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sigma-stage8-results
+          path: output/
+          if-no-files-found: warn
+          
