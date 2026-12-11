@@ -1,0 +1,192 @@
+
+name: Sigma Stage 9 - ELF and Metadata Forensics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  forensic-inventory:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install utilities
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y binutils file unzip
+
+      - name: Download and verify APK
+        run: |
+          set -euo pipefail
+          mkdir -p input output
+          curl -fL --retry 3 \
+            "https://github.com/oymantap/sbr/releases/download/1/Sigma_1.0.0.apk" \
+            -o input/sigma.apk
+          echo "b8815051484f63d97570dd60fd5007e3a84d52fde65d5058279fdc06164248b1  input/sigma.apk" \
+            | sha256sum -c -
+          sha256sum input/sigma.apk > output/apk-sha256.txt
+
+      - name: Extract analysis inputs
+        run: |
+          set -euo pipefail
+          unzip -p input/sigma.apk lib/armeabi-v7a/libil2cpp.so \
+            > input/libil2cpp.so
+          unzip -p input/sigma.apk assets/bin/Data/Managed/Metadata/global-metadata.dat \
+            > input/global-metadata.dat
+          test -s input/libil2cpp.so
+          test -s input/global-metadata.dat
+          sha256sum input/libil2cpp.so input/global-metadata.dat \
+            > output/input-sha256.txt
+          file input/libil2cpp.so input/global-metadata.dat \
+            > output/file-types.txt
+
+      - name: Inspect ELF structure
+        run: |
+          set -euo pipefail
+          readelf -hW input/libil2cpp.so > output/elf-header.txt
+          readelf -lW input/libil2cpp.so > output/elf-program-headers.txt
+          readelf -SW input/libil2cpp.so > output/elf-sections.txt
+          readelf -dW input/libil2cpp.so > output/elf-dynamic.txt 2>&1 || true
+          readelf -rW input/libil2cpp.so > output/elf-relocations.txt 2>&1 || true
+          readelf -nW input/libil2cpp.so > output/elf-build-id.txt 2>&1 || true
+          readelf --dyn-syms -W input/libil2cpp.so \
+            > output/elf-dynamic-symbols.txt 2>&1 || true
+          readelf --symbols -W input/libil2cpp.so \
+            > output/elf-symbols.txt 2>&1 || true
+
+          strings -a -n 6 input/libil2cpp.so \
+            | grep -Ei 'il2cpp|metadata|registration|code.?gen|unity|encrypt|decrypt|obfuscat|fairguard|anogs' \
+            | sort -u > output/elf-focused-strings.txt || true
+
+      - name: Inspect metadata header and entropy
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import math
+          import struct
+          import subprocess
+          from collections import Counter
+
+          def entropy(data):
+              if not data:
+                  return 0.0
+              counts = Counter(data)
+              n = len(data)
+              return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+          binary = open("input/libil2cpp.so", "rb").read()
+          metadata = open("input/global-metadata.dat", "rb").read()
+
+          with open("output/entropy-report.txt", "w") as out:
+              out.write(f"ELF size: {len(binary)} bytes\n")
+              out.write(f"ELF entropy: {entropy(binary):.6f} bits/byte\n")
+              chunk_size = 1024 * 1024
+              for i, start in enumerate(range(0, len(binary), chunk_size)):
+                  chunk = binary[start:start + chunk_size]
+                  out.write(
+                      f"Chunk {i}: offset=0x{start:x}, "
+                      f"size={len(chunk)}, entropy={entropy(chunk):.6f}\n"
+                  )
+              out.write(f"\nMetadata size: {len(metadata)} bytes\n")
+              out.write(f"Metadata entropy: {entropy(metadata):.6f} bits/byte\n")
+
+          with open("output/metadata-header.txt", "w") as out:
+              out.write(f"File size: {len(metadata)} bytes\n")
+              if len(metadata) < 8:
+                  out.write("ERROR: header too short\n")
+              else:
+                  sanity, version = struct.unpack_from("<II", metadata, 0)
+                  out.write(f"Sanity: 0x{sanity:08x}\n")
+                  out.write(f"Expected sanity: 0xfab11baf\n")
+                  out.write(f"Sanity match: {sanity == 0xfab11baf}\n")
+                  out.write(f"Version field: {version}\n\n")
+                  out.write("Index | Offset | Count | Bounds check\n")
+                  for i in range(32):
+                      pos = 8 + i * 8
+                      if pos + 8 > len(metadata):
+                          break
+                      offset, count = struct.unpack_from("<II", metadata, pos)
+                      valid = offset <= len(metadata) and count <= len(metadata)
+                      out.write(
+                          f"{i:02d} | 0x{offset:08x} | "
+                          f"{count} | {valid}\n"
+                      )
+
+          with open("output/metadata-header.hex", "w") as out:
+              out.write(metadata[:512].hex(" ") + "\n")
+
+          result = subprocess.run(
+              ["strings", "-a", "-n", "5", "input/global-metadata.dat"],
+              capture_output=True, text=True, check=False
+          )
+
+          terms = (
+              "Matchmaking", "Lobby", "CustomRoom", "Region",
+              "ServerIP", "ServerPort", "Voice", "Login",
+              "Account", "Player", "Network", "Protocol", "GameServer"
+          )
+
+          matches = sorted({
+              line for line in result.stdout.splitlines()
+              if any(term.lower() in line.lower() for term in terms)
+          })
+
+          with open("output/metadata-focused-strings.txt", "w") as out:
+              out.write("\n".join(matches) if matches else "No matches")
+              out.write("\n")
+
+          print("Static reports generated.")
+          PY
+
+      - name: Generate report
+        if: always()
+        run: |
+          {
+            echo "# Sigma Stage 9 - ELF and Metadata Forensics"
+            echo
+            echo "Read-only offline inspection. No game-server connections or binary modifications."
+            echo
+            echo "## Input hashes"
+            cat output/apk-sha256.txt 2>/dev/null || true
+            cat output/input-sha256.txt 2>/dev/null || true
+            echo
+            echo "## File types"
+            cat output/file-types.txt 2>/dev/null || true
+            echo
+            echo "## ELF header"
+            cat output/elf-header.txt 2>/dev/null || true
+            echo
+            echo "## Entropy"
+            cat output/entropy-report.txt 2>/dev/null || true
+            echo
+            echo "## Metadata header"
+            cat output/metadata-header.txt 2>/dev/null || true
+            echo
+            echo "## ELF sections"
+            cat output/elf-sections.txt 2>/dev/null || true
+            echo
+            echo "## Focused native strings"
+            head -n 250 output/elf-focused-strings.txt 2>/dev/null || true
+            echo
+            echo "## Focused metadata strings"
+            head -n 250 output/metadata-focused-strings.txt 2>/dev/null || true
+          } > output/stage9-report.md
+
+          cat output/stage9-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sigma-stage9-elf-metadata-forensics
+          path: output/
+          if-no-files-found: warn
+          retention-days: 14
+          
