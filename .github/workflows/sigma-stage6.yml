@@ -1,0 +1,161 @@
+
+name: Sigma Stage 6 - IL2CPP Structure Analysis
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Download Sigma APK
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path input, output | Out-Null
+
+          $url = "https://github.com/oymantap/sbr/releases/download/1/Sigma_1.0.0.apk"
+          Invoke-WebRequest -Uri $url -OutFile "input/sigma.apk"
+
+          $expected = "b8815051484f63d97570dd60fd5007e3a84d52fde65d5058279fdc06164248b1"
+          $actual = (Get-FileHash "input/sigma.apk" -Algorithm SHA256).Hash.ToLower()
+
+          if ($actual -ne $expected) {
+            throw "APK SHA256 mismatch. Stopping."
+          }
+
+          Write-Host "APK hash verified."
+
+      - name: Extract IL2CPP files
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $zip = [System.IO.Compression.ZipFile]::OpenRead(
+            "input/sigma.apk"
+          )
+
+          $targets = @(
+            "assets/bin/Data/Managed/Metadata/global-metadata.dat",
+            "lib/armeabi-v7a/libil2cpp.so"
+          )
+
+          foreach ($target in $targets) {
+            $entry = $zip.GetEntry($target)
+
+            if ($null -eq $entry) {
+              throw "Missing APK entry: $target"
+            }
+
+            $name = Split-Path $target -Leaf
+            $destination = "input/$name"
+
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile(
+              $entry,
+              (Join-Path (Get-Location) $destination),
+              $true
+            )
+          }
+
+          $zip.Dispose()
+
+      - name: Download Il2CppDumper source
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v6.7.46 `
+            https://github.com/Perfare/Il2CppDumper.git tools/Il2CppDumper
+
+      - name: Build Il2CppDumper
+        shell: pwsh
+        run: |
+          dotnet build tools/Il2CppDumper/Il2CppDumper/Il2CppDumper.csproj `
+            -c Release -f net8.0
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Il2CppDumper build failed."
+          }
+
+      - name: Run static IL2CPP analysis
+        shell: pwsh
+        run: |
+          $project = "tools/Il2CppDumper/Il2CppDumper"
+          $dll = "$project/bin/Release/net8.0/Il2CppDumper.dll"
+          $config = "$project/bin/Release/net8.0/config.json"
+
+          if (!(Test-Path $dll)) {
+            throw "Il2CppDumper executable not found."
+          }
+
+          if (Test-Path $config) {
+            $settings = Get-Content $config -Raw | ConvertFrom-Json
+            $settings.RequireAnyKey = $false
+            $settings | ConvertTo-Json -Depth 20 |
+              Set-Content $config
+          }
+
+          dotnet $dll `
+            "$((Resolve-Path input/libil2cpp.so).Path)" `
+            "$((Resolve-Path input/global-metadata.dat).Path)" `
+            "$((Resolve-Path output).Path)"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Static analysis failed. No protection bypass will be attempted."
+          }
+
+      - name: Generate focused report
+        shell: pwsh
+        run: |
+          $keywords = @(
+            "Lobby", "Room", "Matchmaking", "MatchMaking",
+            "Region", "ServerIP", "ServerPort",
+            "Login", "Account", "Session", "Player",
+            "CustomRoom", "NetworkLobby"
+          )
+
+          $dump = Get-ChildItem output -Recurse -Filter "dump.cs" |
+            Select-Object -First 1
+
+          if ($dump) {
+            Select-String -Path $dump.FullName `
+              -Pattern $keywords -Context 2,4 |
+              Out-File output/focused-symbols.txt
+          }
+
+          Get-ChildItem output -Recurse -File |
+            Select-Object FullName, Length |
+            Export-Csv output/file-inventory.csv -NoTypeInformation
+
+          @"
+          # Sigma Stage 6
+
+          Static IL2CPP analysis.
+
+          - APK SHA256 verified.
+          - Input: libil2cpp.so + global-metadata.dat.
+          - Tool: Perfare Il2CppDumper v6.7.46.
+          - No original server contacted.
+          - No protection bypass attempted.
+
+          Review dump.cs, DummyDll, script.json,
+          stringliteral.json and focused-symbols.txt.
+          "@ | Set-Content output/stage6-report.md
+
+      - name: Upload Stage 6 results
+        uses: actions/upload-artifact@v4
+        with:
+          name: sigma-stage6-results
+          path: output/
+          if-no-files-found: error
+          retention-days: 14
+          
