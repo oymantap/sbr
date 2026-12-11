@@ -44,6 +44,29 @@ jobs:
             --self-contained false \
             -p:PublishSingleFile=false
 
+
+      - name: Install Il2CppInspector plugins
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PUBLISH="tools-Il2CppInspector/Il2CppInspector.CLI/bin/Release/netcoreapp3.1/linux-x64/publish"
+
+          mkdir -p "$PUBLISH"
+
+          curl -fL \
+            "https://github.com/djkaty/Il2CppInspectorPlugins/releases/latest/download/plugins.zip" \
+            -o /tmp/il2cpp-plugins.zip
+
+          unzip -q /tmp/il2cpp-plugins.zip -d "$PUBLISH"
+
+          test -d "$PUBLISH/plugins"
+
+          find "$PUBLISH/plugins" -maxdepth 2 -type f \
+            | tee output/plugin-inventory.txt
+
+          test -s output/plugin-inventory.txt
+          
       - name: Validate CLI
         run: |
           PUBLISH="tools-Il2CppInspector/Il2CppInspector.CLI/bin/Release/netcoreapp3.1/linux-x64/publish"
