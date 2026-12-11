@@ -41,25 +41,26 @@ jobs:
           dotnet publish \
             -r linux-x64 \
             -c Release \
-            --self-contained true
-
-          cd ../../
-
-          find tools-Il2CppInspector/Il2CppInspector.CLI/bin/Release \
-            -type f -name Il2CppInspector -print
+            --self-contained false \
+            -p:PublishSingleFile=false
 
       - name: Validate CLI
         run: |
-          CLI="tools-Il2CppInspector/Il2CppInspector.CLI/bin/Release/netcoreapp3.1/linux-x64/publish/Il2CppInspector"
+          PUBLISH="tools-Il2CppInspector/Il2CppInspector.CLI/bin/Release/netcoreapp3.1/linux-x64/publish"
 
-          test -f "$CLI"
-          chmod +x "$CLI"
+          test -s "$PUBLISH/Il2CppInspector.dll"
+          test -s "$PUBLISH/Il2CppInspector.runtimeconfig.json"
 
-          "$CLI" --help > output/cli-help.txt 2>&1
+          dotnet --list-runtimes | tee output/runtimes.txt
 
-          grep -q -- '--bin' output/cli-help.txt
-          grep -q -- '--select-outputs' output/cli-help.txt
+          grep -q "Microsoft.NETCore.App 3.1." output/runtimes.txt
 
+          dotnet "$PUBLISH/Il2CppInspector.dll" --help \
+            > output/cli-help.txt 2>&1
+
+          grep -q -- "--bin" output/cli-help.txt
+          grep -q -- "--select-outputs" output/cli-help.txt
+          
       - name: Download and verify Sigma APK
         run: |
           curl -fL \
@@ -69,13 +70,15 @@ jobs:
           echo "b8815051484f63d97570dd60fd5007e3a84d52fde65d5058279fdc06164248b1  input/sigma.apk" \
             | sha256sum -c -
 
+
       - name: Analyze APK metadata
+        shell: bash
         run: |
-          CLI="tools-Il2CppInspector/Il2CppInspector.CLI/bin/Release/netcoreapp3.1/linux-x64/publish/Il2CppInspector"
+          PUBLISH="tools-Il2CppInspector/Il2CppInspector.CLI/bin/Release/netcoreapp3.1/linux-x64/publish"
 
           set +e
 
-          "$CLI" \
+          dotnet "$PUBLISH/Il2CppInspector.dll" \
             --bin input/sigma.apk \
             --select-outputs \
             --cs-out output/csharp \
@@ -84,7 +87,6 @@ jobs:
             > output/analysis.log 2>&1
 
           STATUS=$?
-
           set -e
 
           echo "$STATUS" > output/analysis.exitcode
@@ -98,7 +100,7 @@ jobs:
             | tee output/generated-files.txt
 
           test -s output/generated-files.txt
-
+          
       - name: Generate report
         if: always()
         run: |
