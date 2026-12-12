@@ -1,0 +1,161 @@
+
+name: Sigma - Deep Endpoint and Config Scan
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            unzip apktool \
+            binutils \
+            file \
+            jq \
+            ripgrep \
+            python3
+
+      - name: Download APK
+        run: |
+          mkdir -p work output
+          curl -L --fail \
+            "https://github.com/oymantap/sbr/releases/download/1/Sigma_1.0.0.apk" \
+            -o work/Sigma.apk
+
+          echo "b8815051484f63d97570dd60fd5007e3a84d52fde65d5058279fdc06164248b1  work/Sigma.apk" \
+            | sha256sum -c -
+
+      - name: Extract APK
+        run: |
+          unzip -q work/Sigma.apk -d work/apk
+          apktool d -f work/Sigma.apk -o work/decoded \
+            > output/apktool.log 2>&1 || true
+
+      - name: Inventory configuration files
+        run: |
+          find work/apk work/decoded -type f \
+            \( -iname "*.json" \
+            -o -iname "*.xml" \
+            -o -iname "*.ini" \
+            -o -iname "*.cfg" \
+            -o -iname "*.conf" \
+            -o -iname "*.config" \
+            -o -iname "*.properties" \
+            -o -iname "*.yaml" \
+            -o -iname "*.yml" \
+            -o -iname "*.bytes" \
+            -o -iname "*.dat" \) \
+            2>/dev/null | sort -u \
+            > output/config-files.txt
+
+      - name: Search endpoint indicators
+        run: |
+          rg -a -n -i \
+            'https?://|wss?://|ServerIP|ServerPort|GameServerPort|serverIPPort|CurrentRegion|RegionID|Matchmaking|LobbyService|endpoint|base.?url|gateway|host|port|region|socket|api[_-]?url' \
+            work/apk work/decoded \
+            --glob '!*.png' \
+            --glob '!*.jpg' \
+            --glob '!*.mp4' \
+            --glob '!*.ogg' \
+            --glob '!*.wav' \
+            --glob '!*.ttf' \
+            --glob '!*.otf' \
+            > output/endpoint-indicators.txt || true
+
+      - name: Extract native library strings
+        run: |
+          mkdir -p output/native
+
+          find work/apk/lib -type f -name "*.so" 2>/dev/null |
+          while read -r lib; do
+            name=$(basename "$lib")
+
+            strings -a -n 5 "$lib" \
+              > "output/native/${name}.strings"
+
+            readelf -dW "$lib" \
+              > "output/native/${name}.dynamic" 2>&1 || true
+
+            readelf -Ws "$lib" \
+              > "output/native/${name}.symbols" 2>&1 || true
+          done
+
+      - name: Search native endpoint indicators
+        run: |
+          rg -n -i \
+            'https?://|wss?://|ServerIP|ServerPort|GameServerPort|serverIPPort|CurrentRegion|RegionID|endpoint|gateway|socket|redirect server|setServerIpPort' \
+            output/native \
+            > output/native-indicators.txt || true
+
+      - name: Extract URL and domain candidates
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          sources = [
+              Path("output/endpoint-indicators.txt"),
+              Path("output/native-indicators.txt")
+          ]
+
+          found = set()
+
+          patterns = [
+              r'https?://[^\s"\'<>]+',
+              r'wss?://[^\s"\'<>]+',
+              r'(?<![\w.-])(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?::\d+)?'
+          ]
+
+          for source in sources:
+              if not source.exists():
+                  continue
+              data = source.read_text(errors="ignore")
+              for pattern in patterns:
+                  for match in re.findall(pattern, data):
+                      found.add(match.rstrip(".,;)]}"))
+
+          Path("output/network-candidates.txt").write_text(
+              "\n".join(sorted(found)) + "\n"
+          )
+          print("Candidates:", len(found))
+          PY
+
+      - name: Summarize relevant files
+        run: |
+          {
+            echo "SIGMA CONFIG SCAN"
+            echo "================="
+            echo
+            echo "APK SHA256:"
+            sha256sum work/Sigma.apk
+            echo
+            echo "CONFIG FILES:"
+            cat output/config-files.txt
+            echo
+            echo "NETWORK CANDIDATES:"
+            cat output/network-candidates.txt
+            echo
+            echo "ENDPOINT INDICATORS:"
+            cat output/endpoint-indicators.txt
+            echo
+            echo "NATIVE INDICATORS:"
+            cat output/native-indicators.txt
+          } > output/REPORT.txt
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: sigma-deep-config-scan
+          path: output/
+          if-no-files-found: error
+          retention-days: 14
+          
