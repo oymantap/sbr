@@ -1,5 +1,4 @@
-
-name: Sigma Stage 11 - Full APK Forensics
+name: Sigma Stage 12 - Real Decompilation
 
 on:
   workflow_dispatch:
@@ -8,265 +7,148 @@ permissions:
   contents: read
 
 jobs:
-  full-scan:
+  decompile:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 360
 
     steps:
-      - name: Install tools
+      - name: Prepare workspace
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            unzip apktool \
-            binutils file \
-            python3 ripgrep \
-            jq
+          sudo apt-get install -y unzip zip p7zip-full file binutils python3 openjdk-21-jdk
+          mkdir -p work/{apk,extracted,tools,outputs/{jadx,apktool,ghidra,il2cpp,inventory}}
 
-      - name: Download and verify APK
+      - name: Download and verify original APK
+        working-directory: work
         run: |
-          mkdir -p work output
-
-          curl -L --fail --retry 3 \
+          curl -fL --retry 5 --retry-all-errors \
             "https://github.com/oymantap/sbr/releases/download/1/Sigma_1.0.0.apk" \
-            -o work/Sigma.apk
+            -o apk/Sigma_1.0.0.apk
+          echo "b8815051484f63d97570dd60fd5007e3a84d52fde65d5058279fdc06164248b1  apk/Sigma_1.0.0.apk" | sha256sum -c -
 
-          echo "b8815051484f63d97570dd60fd5007e3a84d52fde65d5058279fdc06164248b1  work/Sigma.apk" \
-            | sha256sum -c -
-
-      - name: Extract complete APK
-        run: |
-          mkdir -p work/apk work/decoded
-
-          unzip -q work/Sigma.apk -d work/apk
-
-          apktool d -f work/Sigma.apk \
-            -o work/decoded \
-            > output/apktool.log 2>&1 || true
-
-          find work/apk -type f \
-            | sort > output/full-file-inventory.txt
-
-          find work/apk -type f \
-            | wc -l > output/file-count.txt
-
-      - name: Analyze all native libraries
-        run: |
-          mkdir -p output/native
-
-          find work/apk -type f -name "*.so" |
-          while read -r lib; do
-            name=$(basename "$lib")
-
-            mkdir -p "output/native/$name"
-
-            file "$lib" \
-              > "output/native/$name/file-info.txt"
-
-            sha256sum "$lib" \
-              > "output/native/$name/hash.txt"
-
-            readelf -hW "$lib" \
-              > "output/native/$name/elf-header.txt" 2>&1 || true
-
-            readelf -lW "$lib" \
-              > "output/native/$name/program-headers.txt" 2>&1 || true
-
-            readelf -SW "$lib" \
-              > "output/native/$name/sections.txt" 2>&1 || true
-
-            readelf -dW "$lib" \
-              > "output/native/$name/dependencies.txt" 2>&1 || true
-
-            readelf -Ws "$lib" \
-              > "output/native/$name/symbols.txt" 2>&1 || true
-
-            strings -a -n 5 "$lib" \
-              > "output/native/$name/strings.txt" || true
-          done
-
-      - name: Analyze Unity metadata and assets
-        run: |
-          mkdir -p output/unity
-
-          find work/apk/assets -type f \
-            | grep -Ei \
-              'global-metadata|\.assets$|\.bundle$|\.resource$|\.bytes$|\.dat$|\.json$|\.config$' \
-            > output/unity/unity-files.txt || true
-
-          find work/apk/assets -type f \
-            \( -name "global-metadata.dat" \
-            -o -name "*.assets" \
-            -o -name "*.bundle" \
-            -o -name "*.bytes" \) |
-          while read -r f; do
-            name=$(basename "$f")
-
-            strings -a -n 5 "$f" \
-              > "output/unity/${name}.strings" || true
-          done
-
-      - name: Extract manifest and configuration
-        run: |
-          mkdir -p output/config
-
-          find work/apk work/decoded -type f \
-            \( -iname "*.json" \
-            -o -iname "*.xml" \
-            -o -iname "*.ini" \
-            -o -iname "*.cfg" \
-            -o -iname "*.conf" \
-            -o -iname "*.config" \
-            -o -iname "*.properties" \
-            -o -iname "*.yaml" \
-            -o -iname "*.yml" \
-            -o -iname "*.txt" \) \
-            > output/config/config-files.txt
-
-          cp work/decoded/AndroidManifest.xml \
-            output/config/AndroidManifest.xml 2>/dev/null || true
-
-          cp work/apk/assets/supplierconfig.json \
-            output/config/ 2>/dev/null || true
-
-          cp work/apk/assets/bin/Data/boot.config \
-            output/config/ 2>/dev/null || true
-
-          cp work/apk/assets/google-services.json \
-            output/config/ 2>/dev/null || true
-
-      - name: Full static string and endpoint scan
+      - name: Download current JADX, Ghidra, and apktool releases
+        working-directory: work
         run: |
           python3 - <<'PY'
-          import re
-          import csv
-          from pathlib import Path
+          import json, urllib.request
+          headers = {"User-Agent": "sigma-stage12"}
+          def latest(repo):
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/releases/latest",
+                  headers=headers
+              )
+              with urllib.request.urlopen(req) as r:
+                  return json.load(r)
+          def download(url, path):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req) as r, open(path, "wb") as f:
+                  f.write(r.read())
 
-          roots = [
-              Path("work/apk"),
-              Path("work/decoded")
-          ]
+          assets = latest("skylot/jadx")["assets"]
+          jadx = next(a for a in assets if a["name"].endswith(".zip") and "with-jre" in a["name"])
+          download(jadx["browser_download_url"], "tools/jadx.zip")
 
-          patterns = {
-              "URL": rb'https?://[^\s"\'<>]+|wss?://[^\s"\'<>]+',
-              "IPv4": rb'(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?',
-              "HOST": rb'(?<![\w.-])(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?::\d{1,5})?',
-              "IP_PORT": rb'(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}'
-          }
+          assets = latest("NationalSecurityAgency/ghidra")["assets"]
+          ghidra = next(a for a in assets if a["name"].endswith(".zip") and a["name"].startswith("ghidra_"))
+          download(ghidra["browser_download_url"], "tools/ghidra.zip")
 
-          indicators = re.compile(
-              rb'ServerIP|ServerPort|GameServerPort|serverIPPort|'
-              rb'CurrentRegion|RegionID|Matchmaking|LobbyService|'
-              rb'OverrideGOP|GOPRootUrl|endpoint|gateway|'
-              rb'protobuf|\.proto|MessageType|Request|Response|'
-              rb'FFVoice|setServerIpPort|redirect server|'
-              rb'heartbeat|socket|connect|login',
-              re.I
-          )
+          assets = latest("iBotPeaches/Apktool")["assets"]
+          apktool = next(a for a in assets if a["name"].endswith(".jar") and " apktool" not in a["name"].lower())
+          download(apktool["browser_download_url"], "tools/apktool.jar")
 
-          rows = []
-          seen = set()
-
-          for root in roots:
-              for path in root.rglob("*"):
-                  if not path.is_file():
-                      continue
-
-                  try:
-                      data = path.read_bytes()
-                  except Exception:
-                      continue
-
-                  rel = str(path)
-
-                  for category, pattern in patterns.items():
-                      for match in re.finditer(pattern, data):
-                          value = match.group().decode(
-                              "utf-8", errors="replace"
-                          ).rstrip(".,;)]}")
-
-                          key = (rel, category, value)
-                          if key not in seen:
-                              seen.add(key)
-                              rows.append((rel, category, value))
-
-                  for match in indicators.finditer(data):
-                      start = max(0, match.start() - 100)
-                      end = min(len(data), match.end() + 180)
-
-                      context = data[start:end].decode(
-                          "utf-8", errors="replace"
-                      ).replace("\n", " ")
-
-                      key = (rel, "INDICATOR", context)
-                      if key not in seen:
-                          seen.add(key)
-                          rows.append((rel, "INDICATOR", context))
-
-          with open(
-              "output/all-network-findings.csv",
-              "w", newline="", encoding="utf-8"
-          ) as f:
-              writer = csv.writer(f)
-              writer.writerow(["file", "category", "value"])
-              writer.writerows(rows)
-
-          print("Total findings:", len(rows))
+          print("JADX:", jadx["name"])
+          print("Ghidra:", ghidra["name"])
+          print("Apktool:", apktool["name"])
           PY
+          unzip -q tools/jadx.zip -d tools/jadx
+          unzip -q tools/ghidra.zip -d tools/ghidra
+          chmod +x tools/jadx/bin/jadx tools/ghidra/ghidra_*/support/analyzeHeadless
 
-      - name: Build protocol and endpoint reports
+      - name: Extract APK and record inventory
+        working-directory: work
         run: |
-          mkdir -p output/reports
+          unzip -q apk/Sigma_1.0.0.apk -d extracted
+          find extracted -type f -printf '%P\t%s bytes\n' | sort > outputs/inventory/apk-files.txt
+          file extracted/lib/armeabi-v7a/*.so > outputs/inventory/native-file-types.txt || true
+          readelf -h extracted/lib/armeabi-v7a/libil2cpp.so > outputs/inventory/libil2cpp-elf-header.txt
+          readelf -S extracted/lib/armeabi-v7a/libil2cpp.so > outputs/inventory/libil2cpp-sections.txt
+          readelf -l extracted/lib/armeabi-v7a/libil2cpp.so > outputs/inventory/libil2cpp-program-headers.txt
+          readelf -d extracted/lib/armeabi-v7a/libil2cpp.so > outputs/inventory/libil2cpp-dynamic.txt || true
+          sha256sum apk/Sigma_1.0.0.apk extracted/assets/bin/Data/Managed/Metadata/global-metadata.dat \
+            extracted/lib/armeabi-v7a/libil2cpp.so > outputs/inventory/sha256.txt
 
-          rg -n -i \
-            'Matchmaking|LobbyService|CustomRoom|GameServerPort|ServerIP|ServerPort|RegionID|CurrentRegion|FFVoice|protobuf|\.proto|Request|Response|heartbeat|socket|redirect' \
-            work/apk work/decoded \
-            --glob '!*.png' \
-            --glob '!*.jpg' \
-            --glob '!*.mp4' \
-            --glob '!*.ogg' \
-            --glob '!*.wav' \
-            > output/reports/protocol-indicators.txt || true
-
-          rg -n -i \
-            'FairGuard|ANOGS|integrity|signature|checksum|anti.?cheat|protection' \
-            output/native \
-            > output/reports/protection-indicators.txt || true
-
-          rg -n -i \
-            'OverrideGOP|GOPRootUrl|ServerIP|ServerPort|GameServerPort|CurrentRegion|RegionID' \
-            work/apk work/decoded \
-            > output/reports/config-network-links.txt || true
-
-      - name: Create summary
+      - name: Decompile DEX with JADX
+        working-directory: work
         run: |
+          set +e
+          tools/jadx/bin/jadx --threads-count 2 --show-bad-code \
+            -d outputs/jadx apk/Sigma_1.0.0.apk \
+            > outputs/jadx-run.log 2>&1
+          echo $? > outputs/jadx-exitcode.txt
+          set -e
+
+      - name: Decode Android resources and Smali with apktool
+        working-directory: work
+        run: |
+          set +e
+          java -jar tools/apktool.jar d -f apk/Sigma_1.0.0.apk \
+            -o outputs/apktool > outputs/apktool-run.log 2>&1
+          echo $? > outputs/apktool-exitcode.txt
+          set -e
+
+      - name: Analyze native libraries with Ghidra headless
+        working-directory: work
+        run: |
+          GHIDRA_DIR="$(find tools/ghidra -maxdepth 1 -type d -name 'ghidra_*' | head -n 1)"
+          mkdir -p outputs/ghidra/projects
+          for LIB in libil2cpp.so libff_voice_engine.so libFairGuard.so libanogs.so libunity.so; do
+            SRC="extracted/lib/armeabi-v7a/$LIB"
+            [ -f "$SRC" ] || continue
+            NAME="${LIB%.so}"
+            set +e
+            "$GHIDRA_DIR/support/analyzeHeadless" \
+              "$PWD/outputs/ghidra/projects" "$NAME" \
+              -import "$PWD/$SRC" \
+              -analysisTimeoutPerFile 2400 \
+              -scriptlog "$PWD/outputs/ghidra/${NAME}-script.log" \
+              > "outputs/ghidra/${NAME}-analysis.log" 2>&1
+            echo $? > "outputs/ghidra/${NAME}-exitcode.txt"
+            set -e
+          done
+
+      - name: Preserve IL2CPP inputs and attempt metadata-aware dump
+        working-directory: work
+        run: |
+          mkdir -p outputs/il2cpp/input
+          cp extracted/assets/bin/Data/Managed/Metadata/global-metadata.dat outputs/il2cpp/input/
+          cp extracted/lib/armeabi-v7a/libil2cpp.so outputs/il2cpp/input/
           {
-            echo "SIGMA FULL APK FORENSICS"
-            echo "======================="
-            echo
-            echo "APK HASH:"
-            sha256sum work/Sigma.apk
-            echo
-            echo "FILE COUNT:"
-            cat output/file-count.txt
-            echo
-            echo "NATIVE LIBRARIES:"
-            find work/apk/lib -name "*.so" 2>/dev/null
-            echo
-            echo "NETWORK FINDINGS:"
-            wc -l output/all-network-findings.csv
-            echo
-            echo "PROTOCOL INDICATORS:"
-            wc -l output/reports/protocol-indicators.txt
-            echo
-            echo "CONFIGURATION FILES:"
-            cat output/config/config-files.txt
-          } > output/REPORT.txt
+            echo "APK: Sigma 1.0.0"
+            echo "Unity metadata version: 24.1 (known from prior inspection)"
+            echo "This job preserves the exact input pair for further parser work."
+            echo "A successful Ghidra import is not equivalent to successful IL2CPP method recovery."
+          } > outputs/il2cpp/README.txt
 
-      - name: Upload complete analysis
+      - name: Package decompilation outputs and essential raw inputs
+        if: always()
+        working-directory: work
+        run: |
+          mkdir -p outputs/raw-essential
+          cp extracted/assets/bin/Data/Managed/Metadata/global-metadata.dat outputs/raw-essential/ 2>/dev/null || true
+          cp extracted/lib/armeabi-v7a/{libil2cpp.so,libff_voice_engine.so,libFairGuard.so,libanogs.so,libunity.so} outputs/raw-essential/ 2>/dev/null || true
+          find extracted -maxdepth 1 -type f -name 'classes*.dex' -exec cp {} outputs/raw-essential/ \; 2>/dev/null || true
+          cp extracted/assets/bin/Data/boot.config outputs/raw-essential/ 2>/dev/null || true
+          cp extracted/AndroidManifest.xml outputs/raw-essential/ 2>/dev/null || true
+          du -sh outputs/* > outputs/size-summary.txt
+          zip -qr sigma-stage12-decompilation.zip outputs
+
+      - name: Upload Stage 12 artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sigma-stage11-full-forensics
-          path: output/
-          if-no-files-found: error
+          name: sigma-stage12-decompilation
+          path: work/sigma-stage12-decompilation.zip
+          if-no-files-found: warn
+          compression-level: 1
           retention-days: 14
           
