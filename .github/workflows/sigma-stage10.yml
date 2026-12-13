@@ -1,0 +1,68 @@
+
+name: Sigma Stage 10 - Config Extraction
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download APK
+        run: |
+          mkdir -p work output
+          curl -L --fail \
+            https://github.com/oymantap/sbr/releases/download/1/Sigma_1.0.0.apk \
+            -o work/Sigma.apk
+
+          echo "b8815051484f63d97570dd60fd5007e3a84d52fde65d5058279fdc06164248b1  work/Sigma.apk" \
+            | sha256sum -c -
+
+      - name: Extract APK
+        run: |
+          unzip -q work/Sigma.apk -d work/apk
+
+      - name: Collect exact config files
+        run: |
+          for f in \
+            assets/supplierconfig.json \
+            assets/bin/Data/boot.config \
+            assets/google-services.json \
+            assets/google-services-desktop.json \
+            assets/bin/Data/boot.config
+          do
+            if [ -f "work/apk/$f" ]; then
+              mkdir -p "output/$(dirname "$f")"
+              cp "work/apk/$f" "output/$f"
+            fi
+          done
+
+      - name: Find configuration references
+        run: |
+          rg -a -n -i \
+            'OverrideGOP|GOPRootUrl|GOPNewRootUrl|version.sigmarena|ServerIP|ServerPort|GameServerPort|RegionID|CurrentRegion|Matchmaking|LobbyService|http://|https://' \
+            work/apk/assets \
+            --glob '*.json' \
+            --glob '*.config' \
+            --glob '*.xml' \
+            --glob '*.txt' \
+            --glob '*.bytes' \
+            > output/config-references.txt || true
+
+      - name: Generate hashes
+        run: |
+          find output -type f -print0 |
+            sort -z |
+            xargs -0 sha256sum \
+            > output/SHA256SUMS
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: sigma-stage10-configs
+          path: output/
+          retention-days: 14
+          
