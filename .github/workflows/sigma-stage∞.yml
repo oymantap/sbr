@@ -1,4 +1,4 @@
-name: Sigma Stage 12 - Real Decompilation
+name: Sigma Stage 12 - Real Decompilation (fixed)
 
 on:
   workflow_dispatch:
@@ -16,7 +16,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y unzip zip p7zip-full file binutils python3 openjdk-21-jdk
-          mkdir -p work/{apk,extracted,tools,outputs/{jadx,apktool,ghidra,il2cpp,inventory}}
+          mkdir -p work/{apk,extracted,tools,outputs/{jadx,apktool,ghidra,il2cpp,inventory,raw-essential}}
 
       - name: Download and verify original APK
         working-directory: work
@@ -26,12 +26,12 @@ jobs:
             -o apk/Sigma_1.0.0.apk
           echo "b8815051484f63d97570dd60fd5007e3a84d52fde65d5058279fdc06164248b1  apk/Sigma_1.0.0.apk" | sha256sum -c -
 
-      - name: Download current JADX, Ghidra, and apktool releases
+      - name: Download Linux JADX CLI, Ghidra, and Apktool
         working-directory: work
         run: |
           python3 - <<'PY'
           import json, urllib.request
-          headers = {"User-Agent": "sigma-stage12"}
+          headers = {"User-Agent": "sigma-stage12-fixed"}
           def latest(repo):
               req = urllib.request.Request(
                   f"https://api.github.com/repos/{repo}/releases/latest",
@@ -42,27 +42,52 @@ jobs:
           def download(url, path):
               req = urllib.request.Request(url, headers=headers)
               with urllib.request.urlopen(req) as r, open(path, "wb") as f:
-                  f.write(r.read())
+                  while True:
+                      block = r.read(1024 * 1024)
+                      if not block:
+                          break
+                      f.write(block)
 
-          assets = latest("skylot/jadx")["assets"]
-          jadx = next(a for a in assets if a["name"].endswith(".zip") and "with-jre" in a["name"])
+          jadx_assets = latest("skylot/jadx")["assets"]
+          candidates = [
+              a for a in jadx_assets
+              if a["name"].lower().endswith(".zip")
+              and a["name"].lower().startswith("jadx-")
+              and "jadx-gui" not in a["name"].lower()
+              and not any(x in a["name"].lower() for x in ("win", "windows", "mac", "source"))
+          ]
+          if not candidates:
+              raise SystemExit("No non-GUI JADX CLI ZIP asset found")
+          jadx = candidates[0]
           download(jadx["browser_download_url"], "tools/jadx.zip")
 
-          assets = latest("NationalSecurityAgency/ghidra")["assets"]
-          ghidra = next(a for a in assets if a["name"].endswith(".zip") and a["name"].startswith("ghidra_"))
+          ghidra_assets = latest("NationalSecurityAgency/ghidra")["assets"]
+          ghidra = next(
+              a for a in ghidra_assets
+              if a["name"].lower().startswith("ghidra_") and a["name"].lower().endswith(".zip")
+          )
           download(ghidra["browser_download_url"], "tools/ghidra.zip")
 
-          assets = latest("iBotPeaches/Apktool")["assets"]
-          apktool = next(a for a in assets if a["name"].endswith(".jar") and " apktool" not in a["name"].lower())
+          apktool_assets = latest("iBotPeaches/Apktool")["assets"]
+          apktool = next(
+              a for a in apktool_assets
+              if a["name"].lower().endswith(".jar") and "empty" not in a["name"].lower()
+          )
           download(apktool["browser_download_url"], "tools/apktool.jar")
 
-          print("JADX:", jadx["name"])
+          print("JADX CLI:", jadx["name"])
           print("Ghidra:", ghidra["name"])
           print("Apktool:", apktool["name"])
           PY
           unzip -q tools/jadx.zip -d tools/jadx
           unzip -q tools/ghidra.zip -d tools/ghidra
-          chmod +x tools/jadx/bin/jadx tools/ghidra/ghidra_*/support/analyzeHeadless
+          JADX_BIN="$(find "$PWD/tools/jadx" -type f -path '*/bin/jadx' | head -n 1)"
+          GHIDRA_HEADLESS="$(find "$PWD/tools/ghidra" -type f -path '*/support/analyzeHeadless' | head -n 1)"
+          test -n "$JADX_BIN"
+          test -n "$GHIDRA_HEADLESS"
+          chmod +x "$JADX_BIN" "$GHIDRA_HEADLESS"
+          echo "$JADX_BIN" > jadx-bin.txt
+          echo "$GHIDRA_HEADLESS" > ghidra-headless.txt
 
       - name: Extract APK and record inventory
         working-directory: work
@@ -80,75 +105,77 @@ jobs:
       - name: Decompile DEX with JADX
         working-directory: work
         run: |
+          JADX_BIN="$(cat jadx-bin.txt)"
           set +e
-          tools/jadx/bin/jadx --threads-count 2 --show-bad-code \
+          "$JADX_BIN" --threads-count 2 --show-bad-code \
             -d outputs/jadx apk/Sigma_1.0.0.apk \
             > outputs/jadx-run.log 2>&1
-          echo $? > outputs/jadx-exitcode.txt
+          CODE=$?
+          echo "$CODE" > outputs/jadx-exitcode.txt
           set -e
+          # Preserve partial results; JADX can return nonzero while still recovering useful classes.
+          test -d outputs/jadx
 
-      - name: Decode Android resources and Smali with apktool
+      - name: Decode Android resources and Smali with Apktool
         working-directory: work
         run: |
           set +e
           java -jar tools/apktool.jar d -f apk/Sigma_1.0.0.apk \
             -o outputs/apktool > outputs/apktool-run.log 2>&1
-          echo $? > outputs/apktool-exitcode.txt
+          CODE=$?
+          echo "$CODE" > outputs/apktool-exitcode.txt
           set -e
+          test -d outputs/apktool
 
       - name: Analyze native libraries with Ghidra headless
         working-directory: work
         run: |
-          GHIDRA_DIR="$(find tools/ghidra -maxdepth 1 -type d -name 'ghidra_*' | head -n 1)"
+          GHIDRA_HEADLESS="$(cat ghidra-headless.txt)"
           mkdir -p outputs/ghidra/projects
           for LIB in libil2cpp.so libff_voice_engine.so libFairGuard.so libanogs.so libunity.so; do
             SRC="extracted/lib/armeabi-v7a/$LIB"
             [ -f "$SRC" ] || continue
             NAME="${LIB%.so}"
             set +e
-            "$GHIDRA_DIR/support/analyzeHeadless" \
+            "$GHIDRA_HEADLESS" \
               "$PWD/outputs/ghidra/projects" "$NAME" \
               -import "$PWD/$SRC" \
               -analysisTimeoutPerFile 2400 \
-              -scriptlog "$PWD/outputs/ghidra/${NAME}-script.log" \
               > "outputs/ghidra/${NAME}-analysis.log" 2>&1
-            echo $? > "outputs/ghidra/${NAME}-exitcode.txt"
+            CODE=$?
+            echo "$CODE" > "outputs/ghidra/${NAME}-exitcode.txt"
             set -e
           done
 
-      - name: Preserve IL2CPP inputs and attempt metadata-aware dump
+      - name: Preserve IL2CPP inputs and metadata
         working-directory: work
         run: |
-          mkdir -p outputs/il2cpp/input
-          cp extracted/assets/bin/Data/Managed/Metadata/global-metadata.dat outputs/il2cpp/input/
-          cp extracted/lib/armeabi-v7a/libil2cpp.so outputs/il2cpp/input/
+          cp extracted/assets/bin/Data/Managed/Metadata/global-metadata.dat outputs/il2cpp/
+          cp extracted/lib/armeabi-v7a/libil2cpp.so outputs/il2cpp/
           {
-            echo "APK: Sigma 1.0.0"
-            echo "Unity metadata version: 24.1 (known from prior inspection)"
-            echo "This job preserves the exact input pair for further parser work."
-            echo "A successful Ghidra import is not equivalent to successful IL2CPP method recovery."
+            echo "Unity metadata version: 24.1 (known from prior inspection)."
+            echo "This is the original binary/metadata pair for metadata-aware IL2CPP tooling."
+            echo "Ghidra import does not itself recover IL2CPP managed methods."
           } > outputs/il2cpp/README.txt
 
-      - name: Package decompilation outputs and essential raw inputs
+      - name: Preserve essential original inputs
         if: always()
         working-directory: work
         run: |
-          mkdir -p outputs/raw-essential
           cp extracted/assets/bin/Data/Managed/Metadata/global-metadata.dat outputs/raw-essential/ 2>/dev/null || true
           cp extracted/lib/armeabi-v7a/{libil2cpp.so,libff_voice_engine.so,libFairGuard.so,libanogs.so,libunity.so} outputs/raw-essential/ 2>/dev/null || true
           find extracted -maxdepth 1 -type f -name 'classes*.dex' -exec cp {} outputs/raw-essential/ \; 2>/dev/null || true
           cp extracted/assets/bin/Data/boot.config outputs/raw-essential/ 2>/dev/null || true
           cp extracted/AndroidManifest.xml outputs/raw-essential/ 2>/dev/null || true
-          du -sh outputs/* > outputs/size-summary.txt
-          zip -qr sigma-stage12-decompilation.zip outputs
+          find outputs -maxdepth 2 -type f -printf '%P\t%s bytes\n' | sort > outputs/file-inventory.txt
 
-      - name: Upload Stage 12 artifact
+      - name: Upload Stage 12 outputs, logs, and essential raw inputs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sigma-stage12-decompilation
-          path: work/sigma-stage12-decompilation.zip
-          if-no-files-found: warn
+          name: sigma-stage12-fixed
+          path: work/outputs/
+          if-no-files-found: error
           compression-level: 1
           retention-days: 14
           
