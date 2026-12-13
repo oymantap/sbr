@@ -1,0 +1,272 @@
+
+name: Sigma Stage 11 - Full APK Forensics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  full-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            unzip apktool \
+            binutils file \
+            python3 ripgrep \
+            jq
+
+      - name: Download and verify APK
+        run: |
+          mkdir -p work output
+
+          curl -L --fail --retry 3 \
+            "https://github.com/oymantap/sbr/releases/download/1/Sigma_1.0.0.apk" \
+            -o work/Sigma.apk
+
+          echo "b8815051484f63d97570dd60fd5007e3a84d52fde65d5058279fdc06164248b1  work/Sigma.apk" \
+            | sha256sum -c -
+
+      - name: Extract complete APK
+        run: |
+          mkdir -p work/apk work/decoded
+
+          unzip -q work/Sigma.apk -d work/apk
+
+          apktool d -f work/Sigma.apk \
+            -o work/decoded \
+            > output/apktool.log 2>&1 || true
+
+          find work/apk -type f \
+            | sort > output/full-file-inventory.txt
+
+          find work/apk -type f \
+            | wc -l > output/file-count.txt
+
+      - name: Analyze all native libraries
+        run: |
+          mkdir -p output/native
+
+          find work/apk -type f -name "*.so" |
+          while read -r lib; do
+            name=$(basename "$lib")
+
+            mkdir -p "output/native/$name"
+
+            file "$lib" \
+              > "output/native/$name/file-info.txt"
+
+            sha256sum "$lib" \
+              > "output/native/$name/hash.txt"
+
+            readelf -hW "$lib" \
+              > "output/native/$name/elf-header.txt" 2>&1 || true
+
+            readelf -lW "$lib" \
+              > "output/native/$name/program-headers.txt" 2>&1 || true
+
+            readelf -SW "$lib" \
+              > "output/native/$name/sections.txt" 2>&1 || true
+
+            readelf -dW "$lib" \
+              > "output/native/$name/dependencies.txt" 2>&1 || true
+
+            readelf -Ws "$lib" \
+              > "output/native/$name/symbols.txt" 2>&1 || true
+
+            strings -a -n 5 "$lib" \
+              > "output/native/$name/strings.txt" || true
+          done
+
+      - name: Analyze Unity metadata and assets
+        run: |
+          mkdir -p output/unity
+
+          find work/apk/assets -type f \
+            | grep -Ei \
+              'global-metadata|\.assets$|\.bundle$|\.resource$|\.bytes$|\.dat$|\.json$|\.config$' \
+            > output/unity/unity-files.txt || true
+
+          find work/apk/assets -type f \
+            \( -name "global-metadata.dat" \
+            -o -name "*.assets" \
+            -o -name "*.bundle" \
+            -o -name "*.bytes" \) |
+          while read -r f; do
+            name=$(basename "$f")
+
+            strings -a -n 5 "$f" \
+              > "output/unity/${name}.strings" || true
+          done
+
+      - name: Extract manifest and configuration
+        run: |
+          mkdir -p output/config
+
+          find work/apk work/decoded -type f \
+            \( -iname "*.json" \
+            -o -iname "*.xml" \
+            -o -iname "*.ini" \
+            -o -iname "*.cfg" \
+            -o -iname "*.conf" \
+            -o -iname "*.config" \
+            -o -iname "*.properties" \
+            -o -iname "*.yaml" \
+            -o -iname "*.yml" \
+            -o -iname "*.txt" \) \
+            > output/config/config-files.txt
+
+          cp work/decoded/AndroidManifest.xml \
+            output/config/AndroidManifest.xml 2>/dev/null || true
+
+          cp work/apk/assets/supplierconfig.json \
+            output/config/ 2>/dev/null || true
+
+          cp work/apk/assets/bin/Data/boot.config \
+            output/config/ 2>/dev/null || true
+
+          cp work/apk/assets/google-services.json \
+            output/config/ 2>/dev/null || true
+
+      - name: Full static string and endpoint scan
+        run: |
+          python3 - <<'PY'
+          import re
+          import csv
+          from pathlib import Path
+
+          roots = [
+              Path("work/apk"),
+              Path("work/decoded")
+          ]
+
+          patterns = {
+              "URL": rb'https?://[^\s"\'<>]+|wss?://[^\s"\'<>]+',
+              "IPv4": rb'(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?',
+              "HOST": rb'(?<![\w.-])(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?::\d{1,5})?',
+              "IP_PORT": rb'(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}'
+          }
+
+          indicators = re.compile(
+              rb'ServerIP|ServerPort|GameServerPort|serverIPPort|'
+              rb'CurrentRegion|RegionID|Matchmaking|LobbyService|'
+              rb'OverrideGOP|GOPRootUrl|endpoint|gateway|'
+              rb'protobuf|\.proto|MessageType|Request|Response|'
+              rb'FFVoice|setServerIpPort|redirect server|'
+              rb'heartbeat|socket|connect|login',
+              re.I
+          )
+
+          rows = []
+          seen = set()
+
+          for root in roots:
+              for path in root.rglob("*"):
+                  if not path.is_file():
+                      continue
+
+                  try:
+                      data = path.read_bytes()
+                  except Exception:
+                      continue
+
+                  rel = str(path)
+
+                  for category, pattern in patterns.items():
+                      for match in re.finditer(pattern, data):
+                          value = match.group().decode(
+                              "utf-8", errors="replace"
+                          ).rstrip(".,;)]}")
+
+                          key = (rel, category, value)
+                          if key not in seen:
+                              seen.add(key)
+                              rows.append((rel, category, value))
+
+                  for match in indicators.finditer(data):
+                      start = max(0, match.start() - 100)
+                      end = min(len(data), match.end() + 180)
+
+                      context = data[start:end].decode(
+                          "utf-8", errors="replace"
+                      ).replace("\n", " ")
+
+                      key = (rel, "INDICATOR", context)
+                      if key not in seen:
+                          seen.add(key)
+                          rows.append((rel, "INDICATOR", context))
+
+          with open(
+              "output/all-network-findings.csv",
+              "w", newline="", encoding="utf-8"
+          ) as f:
+              writer = csv.writer(f)
+              writer.writerow(["file", "category", "value"])
+              writer.writerows(rows)
+
+          print("Total findings:", len(rows))
+          PY
+
+      - name: Build protocol and endpoint reports
+        run: |
+          mkdir -p output/reports
+
+          rg -n -i \
+            'Matchmaking|LobbyService|CustomRoom|GameServerPort|ServerIP|ServerPort|RegionID|CurrentRegion|FFVoice|protobuf|\.proto|Request|Response|heartbeat|socket|redirect' \
+            work/apk work/decoded \
+            --glob '!*.png' \
+            --glob '!*.jpg' \
+            --glob '!*.mp4' \
+            --glob '!*.ogg' \
+            --glob '!*.wav' \
+            > output/reports/protocol-indicators.txt || true
+
+          rg -n -i \
+            'FairGuard|ANOGS|integrity|signature|checksum|anti.?cheat|protection' \
+            output/native \
+            > output/reports/protection-indicators.txt || true
+
+          rg -n -i \
+            'OverrideGOP|GOPRootUrl|ServerIP|ServerPort|GameServerPort|CurrentRegion|RegionID' \
+            work/apk work/decoded \
+            > output/reports/config-network-links.txt || true
+
+      - name: Create summary
+        run: |
+          {
+            echo "SIGMA FULL APK FORENSICS"
+            echo "======================="
+            echo
+            echo "APK HASH:"
+            sha256sum work/Sigma.apk
+            echo
+            echo "FILE COUNT:"
+            cat output/file-count.txt
+            echo
+            echo "NATIVE LIBRARIES:"
+            find work/apk/lib -name "*.so" 2>/dev/null
+            echo
+            echo "NETWORK FINDINGS:"
+            wc -l output/all-network-findings.csv
+            echo
+            echo "PROTOCOL INDICATORS:"
+            wc -l output/reports/protocol-indicators.txt
+            echo
+            echo "CONFIGURATION FILES:"
+            cat output/config/config-files.txt
+          } > output/REPORT.txt
+
+      - name: Upload complete analysis
+        uses: actions/upload-artifact@v4
+        with:
+          name: sigma-stage11-full-forensics
+          path: output/
+          if-no-files-found: error
+          retention-days: 14
+          
